@@ -1,7 +1,7 @@
 //! Example: extract the readable text from an .eml file.
 //!
 //! Usage:
-//!   cargo run -p mailcrush-extractor --example extract_text --features tokio -- [OPTIONS] <email_file>
+//!   cargo run -p mailcrush-extractor --example extract_text -- [OPTIONS] <email_file>
 //!
 //! Options:
 //!   --text           Show the plain text version instead of HTML
@@ -13,26 +13,21 @@
 use std::env;
 use std::process;
 
-use mailcrush_extractor::get_text_content;
+use mailcrush_extractor::{TextOptions, get_text_content};
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
 
-    let mut text = false;
-    let mut html2text = false;
-    let mut attachments = false;
-    let mut all_headers = false;
-    let mut separator = true;
+    let mut options = TextOptions::default();
     let mut path: Option<String> = None;
 
     for arg in &args {
         match arg.as_str() {
-            "--text" => text = true,
-            "--html2text" => html2text = true,
-            "--attachments" => attachments = true,
-            "--all-headers" => all_headers = true,
-            "--no-separator" => separator = false,
+            "--text" => options.text = true,
+            "--html2text" => options.html2text = true,
+            "--attachments" => options.attachments = true,
+            "--all-headers" => options.all_headers = true,
+            "--no-separator" => options.separator = false,
             other if !other.starts_with('-') => path = Some(other.to_string()),
             other => {
                 eprintln!("Unknown option: {other}");
@@ -57,16 +52,7 @@ async fn main() {
         }
     };
 
-    match get_text_content(
-        &content,
-        text,
-        html2text,
-        attachments,
-        all_headers,
-        separator,
-    )
-    .await
-    {
+    match get_text_content(&content, options) {
         Ok(output) => print!("{output}"),
         Err(e) => {
             eprintln!("Error: {e}");

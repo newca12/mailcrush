@@ -102,8 +102,8 @@ pub fn run(file: &Path, attachments_only: bool, base64_only: bool) -> Result<(),
 }
 
 fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() > max_len {
-        format!("{}…", &s[..max_len - 1])
+    if s.chars().count() > max_len {
+        format!("{}…", mailcrush::utils::truncate_chars(s, max_len - 1))
     } else {
         s.to_string()
     }

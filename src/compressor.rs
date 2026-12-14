@@ -2,22 +2,29 @@
 //!
 //! This module provides functionality to:
 //! 1. Deconstruct emails into parts
-//! 2. Decode base64/quoted-printable where necessary
+//! 2. Decode base64 where necessary (quoted-printable bodies are stored
+//!    as-is; decoding them would make byte-identical reconstruction hard
+//!    for negligible gain)
 //! 3. Compress each part with an algorithm suited to its content type
 //! 4. Reconstruct the email by decompressing and re-encoding
-//! 5. Verify reconstruction integrity
+//! 5. Verify reconstruction integrity by comparing the rebuilt email
+//!    byte-for-byte with the original
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{Read as _, Write as _};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use flate2::Compression as GzCompression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use mail_parser::{Encoding, MessageParser, MimeHeaders};
+use mail_parser::{Encoding, Message, MessageParser, MessagePart};
 use sha2::{Digest, Sha256};
 
+use crate::analyzer::{absolute_base, collect_parts, format_content_type, source_base_within};
+use crate::encoding::{
+    Base64Meta, decode_base64_with_meta, encode_base64, encode_base64_with_meta,
+};
 use crate::error::MailCrushError;
+use crate::utils::truncate_chars;
 
 /// Compression algorithm to use for a part
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +104,11 @@ pub struct CompressionReport {
     pub subject: String,
     /// Original total size
     pub original_size: usize,
-    /// Total compressed size
+    /// Total compressed size (sum of compressed part payloads)
     pub compressed_size: usize,
     /// Per-part reports
     pub part_reports: Vec<PartCompressionReport>,
-    /// Whether the full email was successfully reconstructed
+    /// Whether the full email was successfully reconstructed byte-for-byte
     pub full_reconstruction_verified: bool,
     /// Hash of original raw email
     pub original_email_hash: String,
@@ -144,29 +151,39 @@ impl CompressionReport {
 
     /// Print a detailed report
     pub fn print_detailed_report(&self) {
-        println!("{}", "=".repeat(80));
-        println!("📦 COMPRESSION REPORT");
-        println!("{}", "=".repeat(80));
+        let mut out = std::io::stdout().lock();
+        self.write_detailed_report(&mut out);
+    }
 
-        println!("\n📋 EMAIL INFO:");
-        println!("  Subject: {}", self.subject);
-        println!(
+    /// Write the detailed report to a writer (used by the CLI under a stdout lock).
+    pub fn write_detailed_report<W: std::io::Write>(&self, out: &mut W) {
+        let _ = writeln!(out, "{}", "=".repeat(80));
+        let _ = writeln!(out, "📦 COMPRESSION REPORT");
+        let _ = writeln!(out, "{}", "=".repeat(80));
+
+        let _ = writeln!(out, "\n📋 EMAIL INFO:");
+        let _ = writeln!(out, "  Subject: {}", self.subject);
+        let _ = writeln!(
+            out,
             "  Original size: {} bytes ({:.2} KB)",
             self.original_size,
             self.original_size as f64 / 1024.0
         );
-        println!(
+        let _ = writeln!(
+            out,
             "  Compressed size: {} bytes ({:.2} KB)",
             self.compressed_size,
             self.compressed_size as f64 / 1024.0
         );
-        println!(
+        let _ = writeln!(
+            out,
             "  Compression ratio: {:.1}%",
             self.overall_savings_percent()
         );
 
-        println!("\n✅ VERIFICATION:");
-        println!(
+        let _ = writeln!(out, "\n✅ VERIFICATION:");
+        let _ = writeln!(
+            out,
             "  Full email reconstruction: {}",
             if self.full_reconstruction_verified {
                 "✓ VERIFIED"
@@ -174,39 +191,37 @@ impl CompressionReport {
                 "✗ FAILED"
             }
         );
-        println!(
+        let _ = writeln!(
+            out,
             "  Parts verified: {}/{}",
             self.verified_count(),
             self.part_reports.len()
         );
         if self.failed_count() > 0 {
-            println!("  Parts failed: {} ⚠️", self.failed_count());
+            let _ = writeln!(out, "  Parts failed: {} ⚠️", self.failed_count());
         }
 
-        println!("\n🔍 PART DETAILS:");
-        println!("{}", "-".repeat(80));
-        println!(
+        let _ = writeln!(out, "\n🔍 PART DETAILS:");
+        let _ = writeln!(out, "{}", "-".repeat(80));
+        let _ = writeln!(
+            out,
             "{:>4} | {:30} | {:10} | {:>10} | {:>10} | {:>8} | Status",
             "#", "Content-Type", "Algorithm", "Original", "Compressed", "Savings"
         );
-        println!("{}", "-".repeat(80));
-
-        // Helper function to safely truncate a UTF-8 string at character boundarieafely truncate a UTF-8 string at character boundarieafely truncate a UTF-8 string at character boundarieafely truncate a UTF-8 string at character boundaries
-        fn truncate_str(s: &str, max_chars: usize) -> &str {
-            match s.char_indices().nth(max_chars) {
-                Some((idx, _)) => &s[..idx],
-                None => s,
-            }
-        }
+        let _ = writeln!(out, "{}", "-".repeat(80));
 
         for report in &self.part_reports {
             let name = if let Some(ref filename) = report.filename {
-                format!("{} ({})", truncate_str(&report.content_type, 15), filename)
+                format!(
+                    "{} ({})",
+                    truncate_chars(&report.content_type, 15),
+                    filename
+                )
             } else {
                 report.content_type.clone()
             };
             let name = if name.chars().count() > 30 {
-                format!("{}...", truncate_str(&name, 27))
+                format!("{}...", truncate_chars(&name, 27))
             } else {
                 name
             };
@@ -217,7 +232,8 @@ impl CompressionReport {
                 "✗"
             };
 
-            println!(
+            let _ = writeln!(
+                out,
                 "{:>4} | {:30} | {:10} | {:>10} | {:>10} | {:>7.1}% | {}",
                 report.part_index + 1,
                 name,
@@ -228,17 +244,15 @@ impl CompressionReport {
                 status
             );
         }
-        println!("{}", "-".repeat(80));
+        let _ = writeln!(out, "{}", "-".repeat(80));
 
-        // Print errors if any
         if !self.errors.is_empty() {
-            println!("\n⚠️ ERRORS:");
+            let _ = writeln!(out, "\n⚠️ ERRORS:");
             for error in &self.errors {
-                println!("  - {}", error);
+                let _ = writeln!(out, "  - {}", error);
             }
         }
 
-        // Print failed parts details
         let failed_parts: Vec<_> = self
             .part_reports
             .iter()
@@ -246,24 +260,31 @@ impl CompressionReport {
             .collect();
 
         if !failed_parts.is_empty() {
-            println!("\n❌ FAILED PARTS DETAILS:");
+            let _ = writeln!(out, "\n❌ FAILED PARTS DETAILS:");
             for report in failed_parts {
-                println!("  Part {}: {}", report.part_index + 1, report.content_type);
+                let _ = writeln!(
+                    out,
+                    "  Part {}: {}",
+                    report.part_index + 1,
+                    report.content_type
+                );
                 if let Some(ref err) = report.error_message {
-                    println!("    Error: {}", err);
+                    let _ = writeln!(out, "    Error: {}", err);
                 }
-                println!("    Original hash:      {}", report.original_hash);
-                println!("    Reconstructed hash: {}", report.reconstructed_hash);
+                let _ = writeln!(out, "    Original hash:      {}", report.original_hash);
+                let _ = writeln!(out, "    Reconstructed hash: {}", report.reconstructed_hash);
             }
         }
 
-        println!("\n📊 SUMMARY:");
-        println!(
+        let _ = writeln!(out, "\n📊 SUMMARY:");
+        let _ = writeln!(
+            out,
             "  Total savings: {} bytes ({:.1}%)",
             self.original_size.saturating_sub(self.compressed_size),
             self.overall_savings_percent()
         );
-        println!(
+        let _ = writeln!(
+            out,
             "  Verification: {}",
             if self.full_reconstruction_verified && self.failed_count() == 0 {
                 "✓ All parts verified successfully"
@@ -274,27 +295,10 @@ impl CompressionReport {
     }
 }
 
-/// Metadata for base64 encoding preservation
-/// Stores line structure to enable byte-identical reconstruction
-#[derive(Debug, Clone, Default)]
-pub struct Base64Meta {
-    /// Length of each line (excluding line ending) - counts only base64 chars
-    pub line_lengths: Vec<usize>,
-    /// Line ending used for each line (true = CRLF, false = LF)
-    pub line_endings: Vec<bool>,
-    /// Whether there's a trailing line ending after the last line
-    pub has_trailing_newline: bool,
-    /// Trailing whitespace on each line (after base64 chars, before line ending)
-    pub trailing_whitespace: Vec<Vec<u8>>,
-    /// Embedded whitespace within each line: Vec of (position, whitespace_bytes)
-    /// Position is in terms of base64 characters (before the whitespace)
-    pub embedded_whitespace: Vec<Vec<(usize, Vec<u8>)>>,
-}
-
 /// Compressed part data
 #[derive(Debug, Clone)]
 pub struct CompressedPart {
-    /// Part index
+    /// Part index (in top-level message document order)
     pub part_index: usize,
     /// Original content type
     pub content_type: String,
@@ -306,18 +310,39 @@ pub struct CompressedPart {
     pub algorithm: CompressionAlgorithm,
     /// Compressed data
     pub data: Vec<u8>,
-    /// Original decoded data hash for verification
+    /// Hash (hex SHA-256) of the decoded data, for integrity verification
     pub original_hash: String,
-    /// Original raw bytes (for reconstruction verification)
+    /// Original raw (still transfer-encoded) body bytes
     pub original_raw: Vec<u8>,
     /// Base64 metadata for byte-identical reconstruction
     pub base64_meta: Option<Base64Meta>,
+    /// Offset of this part's body in the raw email
+    pub offset_body: usize,
+    /// End offset of this part's body in the raw email
+    pub offset_end: usize,
+    /// Whether this is a container part (multipart or a descended
+    /// `message/rfc822`): its body is the child parts plus skeleton bytes,
+    /// so it is not stored as archive content.
+    pub is_container: bool,
+}
+
+/// All parts in document order, descending into nested `message/rfc822`
+/// messages whose source is a slice of the raw email (see
+/// [`crate::analyzer::collect_parts`]). Transfer-decoded nested sources are
+/// treated as opaque leaves.
+pub(crate) fn all_parts<'a>(message: &'a Message<'a>, raw: &[u8]) -> Vec<MessagePart<'a>> {
+    collect_parts(message.root().root_part(), raw)
 }
 
 /// Email compressor that handles the full compression pipeline
 pub struct EmailCompressor {
     /// Compression level (1-9)
     compression_level: u8,
+}
+
+impl EmailCompressor {
+    /// Maximum part size for trial-based algorithm selection
+    pub const MAX_TRIAL_LEN: usize = 4 * 1024 * 1024;
 }
 
 impl EmailCompressor {
@@ -328,16 +353,28 @@ impl EmailCompressor {
         }
     }
 
-    /// Determine the best compression algorithm for a content type
+    /// The (clamped) compression level in effect
+    pub fn level(&self) -> u8 {
+        self.compression_level
+    }
+
+    /// Pick a compression algorithm for a part.
+    ///
+    /// Already-compressed formats and tiny parts get `None`. For other
+    /// parts up to [`Self::MAX_TRIAL_LEN`], every candidate algorithm
+    /// (Zstd, LZ4, Gzip — order is the tie-break preference) is actually
+    /// tried and the smallest result wins; `None` wins if nothing shrinks
+    /// the data. Larger parts fall back to a content-type/level heuristic
+    /// (their compressed output is still downgraded to `None` by the
+    /// caller if it does not shrink the data).
     pub fn select_algorithm(&self, content_type: &str, data: &[u8]) -> CompressionAlgorithm {
-        // Small data: don't compress
+        // Small data: don't compress (frame overhead would dominate)
         if data.len() < 100 {
             return CompressionAlgorithm::None;
         }
 
         let ct_lower = content_type.to_lowercase();
 
-        // Multipart containers have no body data to compress
         if ct_lower.starts_with("multipart/") {
             return CompressionAlgorithm::None;
         }
@@ -354,44 +391,47 @@ impl EmailCompressor {
             return CompressionAlgorithm::None;
         }
 
-        // Images that are already compressed
-        if ct_lower.starts_with("image/") {
-            if ct_lower.contains("png")
-                || ct_lower.contains("jpeg")
-                || ct_lower.contains("jpg")
-                || ct_lower.contains("gif")
-                || ct_lower.contains("webp")
-            {
-                return CompressionAlgorithm::None;
-            }
-            // BMP and other uncompressed images
-            return CompressionAlgorithm::Zstd;
-        }
-
-        // Video/audio typically already compressed
+        // Already-compressed media
         if ct_lower.starts_with("video/") || ct_lower.starts_with("audio/") {
             return CompressionAlgorithm::None;
         }
-
-        // Text content - use LZ4 for speed or Zstd for ratio based on compression level
-        if ct_lower.starts_with("text/") || ct_lower.contains("json") || ct_lower.contains("xml") {
-            if self.compression_level <= 3 {
-                return CompressionAlgorithm::Lz4;
-            }
-            return CompressionAlgorithm::Zstd;
-        }
-
-        // PDF and office documents - use Zstd
-        if ct_lower.contains("pdf")
-            || ct_lower.contains("msword")
-            || ct_lower.contains("spreadsheet")
-            || ct_lower.contains("presentation")
-            || ct_lower.contains("document")
+        if ct_lower.starts_with("image/")
+            && (ct_lower.contains("png")
+                || ct_lower.contains("jpeg")
+                || ct_lower.contains("jpg")
+                || ct_lower.contains("gif")
+                || ct_lower.contains("webp"))
         {
-            return CompressionAlgorithm::Zstd;
+            return CompressionAlgorithm::None;
         }
 
-        // Default: use Zstd for good compression
+        let is_text =
+            ct_lower.starts_with("text/") || ct_lower.contains("json") || ct_lower.contains("xml");
+
+        // Trial-compress with every candidate and keep the smallest.
+        if data.len() <= Self::MAX_TRIAL_LEN {
+            let candidates = [
+                CompressionAlgorithm::Zstd,
+                CompressionAlgorithm::Lz4,
+                CompressionAlgorithm::Gzip,
+            ];
+            let mut best = CompressionAlgorithm::None;
+            let mut best_len = data.len();
+            for candidate in candidates {
+                if let Ok(compressed) = self.compress(data, candidate)
+                    && compressed.len() < best_len
+                {
+                    best = candidate;
+                    best_len = compressed.len();
+                }
+            }
+            return best;
+        }
+
+        // Large parts: heuristic by type/level (trialing would be costly).
+        if is_text && self.compression_level <= 3 {
+            return CompressionAlgorithm::Lz4;
+        }
         CompressionAlgorithm::Zstd
     }
 
@@ -407,7 +447,7 @@ impl EmailCompressor {
             CompressionAlgorithm::Zstd => {
                 let level = self.compression_level as i32;
                 zstd::encode_all(std::io::Cursor::new(data), level).map_err(|e| {
-                    MailCrushError::ConfigError(format!("Zstd compression failed: {}", e))
+                    MailCrushError::compression("Zstd compression failed", Some(Box::new(e)))
                 })
             }
             CompressionAlgorithm::Gzip => {
@@ -415,308 +455,131 @@ impl EmailCompressor {
                     Vec::new(),
                     GzCompression::new(self.compression_level as u32),
                 );
-                encoder.write_all(data).map_err(MailCrushError::IoError)?;
+                encoder.write_all(data)?;
                 encoder.finish().map_err(MailCrushError::IoError)
             }
         }
     }
 
-    /// Decompress data with the specified algorithm
+    /// Decompress data with the specified algorithm, capped at the
+    /// archive absolute part limit ([`crate::archive::MAX_PART_DECOMPRESSED_LEN`]).
     pub fn decompress(
         &self,
         data: &[u8],
         algorithm: CompressionAlgorithm,
     ) -> Result<Vec<u8>, MailCrushError> {
+        Self::decompress_limited(
+            data,
+            algorithm,
+            crate::archive::MAX_PART_DECOMPRESSED_LEN.min(usize::MAX as u64) as usize,
+        )
+    }
+
+    /// Decompress data, failing if the output would exceed `max_output`
+    /// bytes. Used when reading `.mcr` archives so a crafted file cannot
+    /// expand without bound.
+    pub fn decompress_limited(
+        data: &[u8],
+        algorithm: CompressionAlgorithm,
+        max_output: usize,
+    ) -> Result<Vec<u8>, MailCrushError> {
+        let too_big = |found: usize| {
+            MailCrushError::compression(
+                format!("decompressed size {} exceeds limit {}", found, max_output),
+                None,
+            )
+        };
         match algorithm {
-            CompressionAlgorithm::None => Ok(data.to_vec()),
-            CompressionAlgorithm::Lz4 => lz4_flex::decompress_size_prepended(data).map_err(|e| {
-                MailCrushError::ConfigError(format!("LZ4 decompression failed: {}", e))
-            }),
-            CompressionAlgorithm::Zstd => {
-                zstd::decode_all(std::io::Cursor::new(data)).map_err(|e| {
-                    MailCrushError::ConfigError(format!("Zstd decompression failed: {}", e))
+            CompressionAlgorithm::None => {
+                if data.len() > max_output {
+                    Err(too_big(data.len()))
+                } else {
+                    Ok(data.to_vec())
+                }
+            }
+            CompressionAlgorithm::Lz4 => {
+                // lz4_flex prepends the uncompressed size as u32 LE.
+                if data.len() >= 4 {
+                    let claimed = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                    if claimed > max_output {
+                        return Err(too_big(claimed));
+                    }
+                }
+                lz4_flex::decompress_size_prepended(data).map_err(|e| {
+                    MailCrushError::compression("LZ4 decompression failed", Some(Box::new(e)))
                 })
             }
-            CompressionAlgorithm::Gzip => {
-                let mut decoder = GzDecoder::new(data);
+            CompressionAlgorithm::Zstd => {
+                let decoder = zstd::Decoder::new(std::io::Cursor::new(data)).map_err(|e| {
+                    MailCrushError::compression("Zstd decompression failed", Some(Box::new(e)))
+                })?;
+                let limit = (max_output as u64).saturating_add(1);
                 let mut decompressed = Vec::new();
                 decoder
+                    .take(limit)
+                    .read_to_end(&mut decompressed)
+                    .map_err(|e| {
+                        MailCrushError::compression("Zstd decompression failed", Some(Box::new(e)))
+                    })?;
+                if decompressed.len() > max_output {
+                    Err(too_big(decompressed.len()))
+                } else {
+                    Ok(decompressed)
+                }
+            }
+            CompressionAlgorithm::Gzip => {
+                let decoder = GzDecoder::new(data);
+                let limit = (max_output as u64).saturating_add(1);
+                let mut decompressed = Vec::new();
+                decoder
+                    .take(limit)
                     .read_to_end(&mut decompressed)
                     .map_err(MailCrushError::IoError)?;
-                Ok(decompressed)
+                if decompressed.len() > max_output {
+                    Err(too_big(decompressed.len()))
+                } else {
+                    Ok(decompressed)
+                }
             }
         }
     }
 
-    /// Calculate SHA256 hash of data
-    fn hash_data(data: &[u8]) -> String {
+    /// Calculate SHA256 hash of data (hex)
+    pub(crate) fn hash_data(data: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(data);
-        format!("{:x}", hasher.finalize())
-    }
-
-    /// Decode base64 content and extract metadata for byte-identical reconstruction
-    fn decode_base64_with_meta(data: &[u8]) -> Result<(Vec<u8>, Base64Meta), MailCrushError> {
-        let mut meta = Base64Meta::default();
-        let mut cleaned = Vec::with_capacity(data.len());
-        let mut current_line_len = 0; // Count of base64 characters only
-        let mut current_trailing_ws = Vec::new();
-        let mut current_embedded_ws: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut in_trailing_ws = false;
-        let mut i = 0;
-
-        while i < data.len() {
-            let b = data[i];
-
-            if b == b'\r' && i + 1 < data.len() && data[i + 1] == b'\n' {
-                // CRLF line ending
-                meta.line_lengths.push(current_line_len);
-                meta.line_endings.push(true);
-                meta.trailing_whitespace.push(current_trailing_ws.clone());
-                meta.embedded_whitespace.push(current_embedded_ws.clone());
-                current_line_len = 0;
-                current_trailing_ws.clear();
-                current_embedded_ws.clear();
-                in_trailing_ws = false;
-                i += 2;
-            } else if b == b'\n' {
-                // LF line ending
-                meta.line_lengths.push(current_line_len);
-                meta.line_endings.push(false);
-                meta.trailing_whitespace.push(current_trailing_ws.clone());
-                meta.embedded_whitespace.push(current_embedded_ws.clone());
-                current_line_len = 0;
-                current_trailing_ws.clear();
-                current_embedded_ws.clear();
-                in_trailing_ws = false;
-                i += 1;
-            } else if b == b' ' || b == b'\t' {
-                // Whitespace - could be trailing or embedded
-                in_trailing_ws = true;
-                current_trailing_ws.push(b);
-                i += 1;
-            } else {
-                // Base64 character
-                if in_trailing_ws {
-                    // Whitespace was embedded, not trailing - record its position
-                    // Position is the count of base64 chars seen so far on this line
-                    current_embedded_ws.push((current_line_len, current_trailing_ws.clone()));
-                    current_trailing_ws.clear();
-                    in_trailing_ws = false;
-                }
-                cleaned.push(b);
-                current_line_len += 1;
-                i += 1;
-            }
-        }
-
-        // Handle last line (if no trailing newline)
-        if current_line_len > 0 || !current_trailing_ws.is_empty() {
-            meta.line_lengths.push(current_line_len);
-            meta.line_endings.push(false); // No line ending for last line without newline
-            meta.trailing_whitespace.push(current_trailing_ws);
-            meta.embedded_whitespace.push(current_embedded_ws);
-            meta.has_trailing_newline = false;
-        } else if !meta.line_lengths.is_empty() {
-            meta.has_trailing_newline = true;
-        }
-
-        let decoded = BASE64_STANDARD
-            .decode(&cleaned)
-            .map_err(|e| MailCrushError::ParseError(format!("Base64 decode failed: {}", e)))?;
-
-        Ok((decoded, meta))
-    }
-
-    /// Decode base64 content (legacy method without metadata)
-    #[allow(dead_code)]
-    fn decode_base64(data: &[u8]) -> Result<Vec<u8>, MailCrushError> {
-        let (decoded, _) = Self::decode_base64_with_meta(data)?;
-        Ok(decoded)
-    }
-
-    /// Encode data to base64 using original metadata for byte-identical output
-    fn encode_base64_with_meta(data: &[u8], meta: &Base64Meta) -> Vec<u8> {
-        let encoded = BASE64_STANDARD.encode(data);
-        let encoded_bytes = encoded.as_bytes();
-        let mut result = Vec::with_capacity(encoded.len() + meta.line_lengths.len() * 2);
-        let mut pos = 0;
-
-        for (i, &line_len) in meta.line_lengths.iter().enumerate() {
-            // Get embedded whitespace for this line (if any)
-            let embedded_ws = if i < meta.embedded_whitespace.len() {
-                &meta.embedded_whitespace[i]
-            } else {
-                &vec![]
-            };
-
-            // Build this line with embedded whitespace inserted at correct positions
-            let line_end = (pos + line_len).min(encoded_bytes.len());
-            let mut line_pos = 0; // Position within this line's base64 chars
-            let mut ws_idx = 0; // Index into embedded_ws
-
-            while pos + line_pos < line_end {
-                // Check if we need to insert embedded whitespace at this position
-                while ws_idx < embedded_ws.len() && embedded_ws[ws_idx].0 == line_pos {
-                    result.extend_from_slice(&embedded_ws[ws_idx].1);
-                    ws_idx += 1;
-                }
-                // Add the base64 character
-                if pos + line_pos < encoded_bytes.len() {
-                    result.push(encoded_bytes[pos + line_pos]);
-                }
-                line_pos += 1;
-            }
-
-            // Check for any remaining embedded whitespace at end of base64 chars
-            while ws_idx < embedded_ws.len() && embedded_ws[ws_idx].0 == line_pos {
-                result.extend_from_slice(&embedded_ws[ws_idx].1);
-                ws_idx += 1;
-            }
-
-            pos = line_end;
-
-            // Add trailing whitespace if any
-            if i < meta.trailing_whitespace.len() {
-                result.extend_from_slice(&meta.trailing_whitespace[i]);
-            }
-
-            // Add line ending (except for last line without trailing newline)
-            let is_last_line = i == meta.line_lengths.len() - 1;
-            if !is_last_line || meta.has_trailing_newline {
-                if i < meta.line_endings.len() && meta.line_endings[i] {
-                    result.extend_from_slice(b"\r\n");
-                } else if !is_last_line || meta.has_trailing_newline {
-                    result.extend_from_slice(b"\n");
-                }
-            }
-        }
-
-        // Handle any remaining encoded data (shouldn't happen with correct metadata)
-        if pos < encoded_bytes.len() {
-            result.extend_from_slice(&encoded_bytes[pos..]);
-        }
-
-        result
-    }
-
-    /// Encode data to base64 with standard 76-char line wrapping
-    fn encode_base64(data: &[u8]) -> Vec<u8> {
-        // Encode with line wrapping at 76 characters (MIME standard)
-        let encoded = BASE64_STANDARD.encode(data);
-        let mut result = Vec::with_capacity(encoded.len() + encoded.len() / 76);
-
-        for (i, chunk) in encoded.as_bytes().chunks(76).enumerate() {
-            if i > 0 {
-                result.extend_from_slice(b"\r\n");
-            }
-            result.extend_from_slice(chunk);
-        }
-        result
-    }
-
-    /// Decode quoted-printable content
-    #[allow(dead_code)]
-    fn decode_quoted_printable(data: &[u8]) -> Result<Vec<u8>, MailCrushError> {
-        let mut result = Vec::with_capacity(data.len());
-        let mut i = 0;
-
-        while i < data.len() {
-            if data[i] == b'=' {
-                if i + 2 < data.len() {
-                    // Check for soft line break
-                    if data[i + 1] == b'\r' && i + 2 < data.len() && data[i + 2] == b'\n' {
-                        i += 3;
-                        continue;
-                    } else if data[i + 1] == b'\n' {
-                        i += 2;
-                        continue;
-                    }
-
-                    // Decode hex pair
-                    let hex_str = std::str::from_utf8(&data[i + 1..i + 3]).map_err(|e| {
-                        MailCrushError::ParseError(format!("Invalid QP encoding: {}", e))
-                    })?;
-
-                    if let Ok(byte) = u8::from_str_radix(hex_str, 16) {
-                        result.push(byte);
-                        i += 3;
-                        continue;
-                    }
-                }
-                result.push(data[i]);
-                i += 1;
-            } else {
-                result.push(data[i]);
-                i += 1;
-            }
-        }
-
-        Ok(result)
-    }
-
-    /// Encode data to quoted-printable
-    fn encode_quoted_printable(data: &[u8]) -> Vec<u8> {
-        let mut result = Vec::with_capacity(data.len() * 3);
-        let mut line_len = 0;
-
-        for &byte in data {
-            let encoded = if byte == b'\t' || byte == b' ' {
-                // Space and tab are allowed unless at end of line
-                vec![byte]
-            } else if (33..=126).contains(&byte) && byte != b'=' {
-                // Printable ASCII except '='
-                vec![byte]
-            } else if byte == b'\r' || byte == b'\n' {
-                // Pass through line endings
-                vec![byte]
-            } else {
-                // Encode as =XX
-                format!("={:02X}", byte).into_bytes()
-            };
-
-            // Handle line length (soft line break at 76 chars)
-            if line_len + encoded.len() > 75 && byte != b'\r' && byte != b'\n' {
-                result.extend_from_slice(b"=\r\n");
-                line_len = 0;
-            }
-
-            if byte == b'\n' {
-                line_len = 0;
-            } else {
-                line_len += encoded.len();
-            }
-
-            result.extend(encoded);
-        }
-
-        result
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
     }
 
     /// Process a single email part: decode, compress, and prepare for reconstruction
     fn process_part(
         &self,
-        part: &mail_parser::MessagePart,
+        part: &MessagePart<'_>,
         raw_content: &[u8],
         part_index: usize,
     ) -> Result<(CompressedPart, PartCompressionReport), MailCrushError> {
-        let content_type = part
-            .content_type()
-            .map(|ct| format!("{}/{:?}", ct.ctype(), ct.subtype()))
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-
+        let content_type = format_content_type(part);
         let filename = part.attachment_name().map(|s| s.to_string());
-        let encoding = part.encoding;
+        let encoding = part.encoding();
         let is_base64 = matches!(encoding, Encoding::Base64);
+        // Multipart containers and descended message/rfc822 containers hold
+        // their child parts; their own bodies are skeleton, not content.
+        let is_container = part.is_multipart()
+            || (part.is_message()
+                && part
+                    .nested()
+                    .is_some_and(|n| source_base_within(n.source_bytes(), raw_content).is_some()));
+        let is_multipart = is_container;
 
-        // Check if this is a multipart container
-        let is_multipart = content_type.to_lowercase().starts_with("multipart/");
+        let base = absolute_base(part, raw_content);
+        let offset_start = base + part.offset_body() as usize;
+        let offset_end = base + part.offset_end() as usize;
 
-        // Get raw part data
-        let offset_start = part.offset_body as usize;
-        let offset_end = part.offset_end as usize;
-
-        if offset_end > raw_content.len() {
+        if offset_end > raw_content.len() || offset_start > offset_end {
             return Err(MailCrushError::InvalidStructure(format!(
                 "Part offset out of bounds: {}-{} (content len: {})",
                 offset_start,
@@ -725,34 +588,27 @@ impl EmailCompressor {
             )));
         }
 
-        // For multipart containers, we don't compress the body (it contains sub-parts)
-        // We just keep track of it for reconstruction
-        let raw_part_data = if is_multipart {
-            // Multipart containers: store empty data, the structure is implicit
-            &[] as &[u8]
+        // For multipart containers, we don't compress the body (it contains
+        // sub-parts); the structure is stored separately in the archive.
+        let raw_part_data: &[u8] = if is_multipart {
+            &[]
         } else {
             &raw_content[offset_start..offset_end]
         };
 
-        let original_encoded_size = if is_multipart {
-            0 // Don't count multipart container as data
-        } else {
-            raw_part_data.len()
-        };
+        let original_encoded_size = raw_part_data.len();
 
-        // Decode if necessary (skip for multipart)
-        // For QP text content: DON'T decode - store raw to preserve byte-identical reconstruction
-        // QP decoding saves minimal space and makes byte-identical reconstruction very difficult
-        // For base64: try to decode, but if it fails (malformed base64), fall back to raw storage
+        // Decode if necessary (skip for multipart).
+        // For QP and other non-Base64 content: store raw bytes for
+        // byte-identical reconstruction.
+        // For base64: try to decode, but if it fails (malformed base64),
+        // fall back to raw storage without decoding.
         let (decoded_data, was_decoded, base64_meta) = if is_multipart {
             (Vec::new(), false, None)
         } else if is_base64 {
-            // Try to decode base64, fall back to raw storage if it fails
-            match Self::decode_base64_with_meta(raw_part_data) {
+            match decode_base64_with_meta(raw_part_data) {
                 Ok((decoded, meta)) => (decoded, true, Some(meta)),
                 Err(_) => {
-                    // Base64 is malformed - store raw bytes without decoding
-                    // This preserves the original content exactly
                     tracing::debug!(
                         "Base64 decode failed for part {}, storing raw content",
                         part_index
@@ -761,29 +617,28 @@ impl EmailCompressor {
                 }
             }
         } else {
-            // For QP and non-encoded content: store raw bytes for byte-identical reconstruction
             (raw_part_data.to_vec(), false, None)
         };
 
         let decoded_size = decoded_data.len();
         let original_hash = Self::hash_data(&decoded_data);
 
-        // Select and apply compression (skip for multipart)
-        let algorithm = if is_multipart {
+        let mut algorithm = if is_multipart {
             CompressionAlgorithm::None
         } else {
             self.select_algorithm(&content_type, &decoded_data)
         };
 
-        let compressed_data = self.compress(&decoded_data, algorithm)?;
+        let mut compressed_data = self.compress(&decoded_data, algorithm)?;
+        // Never store a payload larger than the data it came from.
+        if algorithm != CompressionAlgorithm::None
+            && compressed_data.len() >= decoded_data.len()
+            && !decoded_data.is_empty()
+        {
+            algorithm = CompressionAlgorithm::None;
+            compressed_data = decoded_data.clone();
+        }
         let compressed_size = compressed_data.len();
-
-        // For multipart, store the raw offsets for reconstruction but not the data
-        let original_raw = if is_multipart {
-            Vec::new()
-        } else {
-            raw_part_data.to_vec()
-        };
 
         let compressed_part = CompressedPart {
             part_index,
@@ -793,8 +648,11 @@ impl EmailCompressor {
             algorithm,
             data: compressed_data,
             original_hash: original_hash.clone(),
-            original_raw,
+            original_raw: raw_part_data.to_vec(),
             base64_meta,
+            offset_body: offset_start,
+            offset_end,
+            is_container,
         };
 
         let report = PartCompressionReport {
@@ -808,38 +666,41 @@ impl EmailCompressor {
             decoded_size,
             compressed_size,
             original_hash,
-            reconstructed_hash: String::new(), // Will be filled during verification
-            reconstruction_verified: false,    // Will be set during verification
+            reconstructed_hash: String::new(), // filled during verification
+            reconstruction_verified: false,    // set during verification
             error_message: None,
         };
 
         Ok((compressed_part, report))
     }
 
-    /// Reconstruct a part: decompress and re-encode if necessary
+    /// Reconstruct a part's original (transfer-encoded) body bytes:
+    /// decompress, then re-encode Base64 if it was decoded earlier.
+    /// Non-Base64 bodies were stored raw, so they are returned as-is.
     fn reconstruct_part(&self, compressed: &CompressedPart) -> Result<Vec<u8>, MailCrushError> {
-        // Decompress
         let decompressed = self.decompress(&compressed.data, compressed.algorithm)?;
 
-        // Re-encode if it was originally base64 or quoted-printable
         let reconstructed = match compressed.original_encoding {
             Encoding::Base64 if compressed.was_base64_decoded => {
-                // Use metadata for byte-identical reconstruction if available
                 if let Some(ref meta) = compressed.base64_meta {
-                    Self::encode_base64_with_meta(&decompressed, meta)
+                    encode_base64_with_meta(&decompressed, meta)
                 } else {
-                    Self::encode_base64(&decompressed)
+                    encode_base64(&decompressed)
                 }
             }
-            Encoding::QuotedPrintable => Self::encode_quoted_printable(&decompressed),
             _ => decompressed,
         };
 
         Ok(reconstructed)
     }
 
-    /// Compress an entire email and generate a report
-    pub fn compress_email(&self, raw_content: &[u8]) -> Result<CompressionReport, MailCrushError> {
+    /// Compress an entire email, returning the report and the compressed
+    /// parts (single pass). The caller owns archive serialization via
+    /// [`crate::archive::write_archive`].
+    pub fn compress_email_full(
+        &self,
+        raw_content: &[u8],
+    ) -> Result<(CompressionReport, Vec<CompressedPart>), MailCrushError> {
         if raw_content.is_empty() {
             return Err(MailCrushError::EmptyMail);
         }
@@ -855,14 +716,14 @@ impl EmailCompressor {
 
         let original_email_hash = Self::hash_data(raw_content);
         let original_size = raw_content.len();
+        let parts = all_parts(&message, raw_content);
 
-        let mut part_reports = Vec::new();
-        let mut compressed_parts = Vec::new();
-        let mut errors = Vec::new();
-        let mut total_compressed_size = 0;
+        let mut part_reports: Vec<PartCompressionReport> = Vec::with_capacity(parts.len());
+        let mut compressed_parts: Vec<CompressedPart> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut total_compressed_size = 0usize;
 
-        // Process each part
-        for (part_idx, part) in message.parts.iter().enumerate() {
+        for (part_idx, part) in parts.iter().enumerate() {
             match self.process_part(part, raw_content, part_idx) {
                 Ok((compressed, report)) => {
                     total_compressed_size += compressed.data.len();
@@ -871,20 +732,14 @@ impl EmailCompressor {
                 }
                 Err(e) => {
                     errors.push(format!("Part {}: {}", part_idx + 1, e));
-                    // Create a failed report
-                    let content_type = part
-                        .content_type()
-                        .map(|ct| format!("{}/{:?}", ct.ctype(), ct.subtype()))
-                        .unwrap_or_else(|| "unknown".to_string());
-
                     part_reports.push(PartCompressionReport {
                         part_index: part_idx,
-                        content_type,
+                        content_type: format_content_type(part),
                         filename: part.attachment_name().map(|s| s.to_string()),
-                        original_encoding: format!("{:?}", part.encoding),
+                        original_encoding: format!("{:?}", part.encoding()),
                         was_base64_decoded: false,
                         algorithm: CompressionAlgorithm::None,
-                        original_encoded_size: (part.offset_end - part.offset_body) as usize,
+                        original_encoded_size: (part.offset_end() - part.offset_body()) as usize,
                         decoded_size: 0,
                         compressed_size: 0,
                         original_hash: String::new(),
@@ -896,117 +751,105 @@ impl EmailCompressor {
             }
         }
 
-        // Verify reconstruction of each part
-        for (i, compressed) in compressed_parts.iter().enumerate() {
-            // Skip verification for multipart containers (they have no body content)
-            if compressed
-                .content_type
-                .to_lowercase()
-                .starts_with("multipart/")
-            {
-                part_reports[i].reconstructed_hash = compressed.original_hash.clone();
-                part_reports[i].reconstruction_verified = true;
-                continue;
-            }
-
+        // Verify each part by actually reconstructing its encoded body and
+        // comparing with the original raw body bytes. Reports are located
+        // via part_index (compressed_parts skips failed parts).
+        let mut all_parts_verified = true;
+        for compressed in &compressed_parts {
+            let report = &mut part_reports[compressed.part_index];
             match self.reconstruct_part(compressed) {
                 Ok(reconstructed) => {
-                    let reconstructed_hash = Self::hash_data(&reconstructed);
-
-                    // For verification, compare the reconstructed content to original raw content
-                    // For base64: we decode and re-encode, so compare raw to reconstructed
-                    // For other content (including QP): we store raw, so compare raw bytes directly
-                    let verified = if compressed.was_base64_decoded {
-                        // Base64: compare the reconstructed encoded bytes to original raw
-                        reconstructed == compressed.original_raw
-                    } else {
-                        // Non-base64 (including QP): compare decompressed to original raw
-                        let decompressed =
-                            self.decompress(&compressed.data, compressed.algorithm)?;
-                        decompressed == compressed.original_raw
-                    };
-
-                    part_reports[i].reconstructed_hash = reconstructed_hash;
-                    part_reports[i].reconstruction_verified = verified;
-
+                    let verified = reconstructed == compressed.original_raw;
+                    report.reconstructed_hash = Self::hash_data(&reconstructed);
+                    report.reconstruction_verified = verified;
                     if !verified {
-                        part_reports[i].error_message =
-                            Some("Decoded content mismatch after reconstruction".to_string());
+                        all_parts_verified = false;
+                        report.error_message =
+                            Some("Reconstructed content differs from original".to_string());
+                        errors.push(format!(
+                            "Part {} reconstruction mismatch",
+                            compressed.part_index + 1
+                        ));
                     }
                 }
                 Err(e) => {
-                    part_reports[i].reconstruction_verified = false;
-                    part_reports[i].error_message = Some(format!("Reconstruction failed: {}", e));
-                    errors.push(format!("Part {} reconstruction failed: {}", i + 1, e));
+                    all_parts_verified = false;
+                    report.reconstruction_verified = false;
+                    report.error_message = Some(format!("Reconstruction failed: {}", e));
+                    errors.push(format!(
+                        "Part {} reconstruction failed: {}",
+                        compressed.part_index + 1,
+                        e
+                    ));
                 }
             }
         }
+        if part_reports.iter().any(|r| !r.reconstruction_verified) {
+            all_parts_verified = false;
+        }
 
-        // Calculate full reconstruction verification
-        let all_parts_verified = part_reports.iter().all(|r| r.reconstruction_verified);
-
-        // Try to reconstruct the full email
-        let mut reconstructed_email = raw_content.to_vec();
+        // Rebuild the full email in a single forward pass (linear): copy
+        // skeleton gaps and reconstructed container-free bodies in offset
+        // order, then compare byte-for-byte with the original.
+        let mut reconstructed_email = Vec::with_capacity(raw_content.len());
         let mut reconstruction_success = true;
-
-        // Reconstruct parts in reverse order to maintain offset validity
-        let mut parts_with_offsets: Vec<_> = message
-            .parts
+        let mut spliceable: Vec<&CompressedPart> = compressed_parts
             .iter()
-            .enumerate()
-            .map(|(i, p)| (i, p.offset_body as usize, p.offset_end as usize))
+            .filter(|c| !c.is_container)
             .collect();
-        parts_with_offsets.sort_by_key(|b| std::cmp::Reverse(b.1)); // Sort by offset descending
+        spliceable.sort_by_key(|c| c.offset_body);
 
-        for (part_idx, offset_start, offset_end) in parts_with_offsets {
-            // Skip if offsets are out of bounds for current reconstructed email
-            if offset_start > reconstructed_email.len() || offset_end > reconstructed_email.len() {
-                tracing::warn!(
-                    "Skipping part {} reconstruction: offsets ({}, {}) out of bounds for email length {}",
-                    part_idx,
-                    offset_start,
-                    offset_end,
-                    reconstructed_email.len()
-                );
-                continue;
+        let mut cursor = 0usize;
+        for compressed in spliceable {
+            if compressed.offset_body < cursor || compressed.offset_end > raw_content.len() {
+                reconstruction_success = false;
+                break;
             }
-
-            if let Some(compressed) = compressed_parts.iter().find(|c| c.part_index == part_idx) {
-                match self.reconstruct_part(compressed) {
-                    Ok(reconstructed_part) => {
-                        // Replace the part in the email
-                        let mut new_email = Vec::with_capacity(reconstructed_email.len());
-                        new_email.extend_from_slice(&reconstructed_email[..offset_start]);
-                        new_email.extend_from_slice(&reconstructed_part);
-                        new_email.extend_from_slice(&reconstructed_email[offset_end..]);
-                        reconstructed_email = new_email;
-                    }
-                    Err(_) => {
-                        reconstruction_success = false;
-                    }
+            match self.reconstruct_part(compressed) {
+                Ok(reconstructed_part) => {
+                    reconstructed_email
+                        .extend_from_slice(&raw_content[cursor..compressed.offset_body]);
+                    reconstructed_email.extend_from_slice(&reconstructed_part);
+                    cursor = compressed.offset_end;
+                }
+                Err(_) => {
+                    reconstruction_success = false;
+                    break;
                 }
             }
+        }
+        if reconstruction_success {
+            reconstructed_email.extend_from_slice(&raw_content[cursor..]);
         }
 
         let reconstructed_email_hash = Self::hash_data(&reconstructed_email);
+        let full_reconstruction_verified = all_parts_verified
+            && reconstruction_success
+            && reconstructed_email_hash == original_email_hash
+            && reconstructed_email == raw_content;
 
-        // For full verification, compare decoded content of all parts
-        // The raw email might differ due to base64 line wrapping differences
-        let full_reconstruction_verified = all_parts_verified && reconstruction_success;
-
-        Ok(CompressionReport {
-            subject,
-            original_size,
-            compressed_size: total_compressed_size,
-            part_reports,
-            full_reconstruction_verified,
-            original_email_hash,
-            reconstructed_email_hash,
-            errors,
-        })
+        Ok((
+            CompressionReport {
+                subject,
+                original_size,
+                compressed_size: total_compressed_size,
+                part_reports,
+                full_reconstruction_verified,
+                original_email_hash,
+                reconstructed_email_hash,
+                errors,
+            },
+            compressed_parts,
+        ))
     }
 
-    /// Get compressed parts for storage (returns the compressed data structure)
+    /// Compress an entire email and generate a report (parts discarded;
+    /// prefer [`Self::compress_email_full`] when storing an archive).
+    pub fn compress_email(&self, raw_content: &[u8]) -> Result<CompressionReport, MailCrushError> {
+        Ok(self.compress_email_full(raw_content)?.0)
+    }
+
+    /// Get compressed parts for storage.
     pub fn get_compressed_parts(
         &self,
         raw_content: &[u8],
@@ -1014,18 +857,14 @@ impl EmailCompressor {
         if raw_content.is_empty() {
             return Err(MailCrushError::EmptyMail);
         }
-
         let message = MessageParser::default()
             .parse(raw_content)
             .ok_or_else(|| MailCrushError::ParseError("Failed to parse email".to_string()))?;
-
         let mut compressed_parts = Vec::new();
-
-        for (part_idx, part) in message.parts.iter().enumerate() {
+        for (part_idx, part) in all_parts(&message, raw_content).iter().enumerate() {
             let (compressed, _) = self.process_part(part, raw_content, part_idx)?;
             compressed_parts.push(compressed);
         }
-
         Ok(compressed_parts)
     }
 }
@@ -1033,49 +872,6 @@ impl EmailCompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_base64_roundtrip() {
-        let original = b"Hello, World! This is a test message.";
-        let encoded = EmailCompressor::encode_base64(original);
-        let decoded = EmailCompressor::decode_base64(&encoded).unwrap();
-        assert_eq!(original.to_vec(), decoded);
-    }
-
-    #[test]
-    fn test_base64_byte_identical_roundtrip() {
-        // Test with various line endings and structures
-        let test_cases = [
-            // Standard CRLF with 76-char lines
-            b"SGVsbG8sIFdvcmxkIQ==\r\n".to_vec(),
-            // LF only
-            b"SGVsbG8sIFdvcmxkIQ==\n".to_vec(),
-            // No trailing newline
-            b"SGVsbG8sIFdvcmxkIQ==".to_vec(),
-            // Mixed line lengths with CRLF
-            b"SGVsbG8s\r\nIFdvcmxkIQ==\r\n".to_vec(),
-            // Mixed line lengths with LF
-            b"SGVsbG8s\nIFdvcmxkIQ==\n".to_vec(),
-            // Trailing whitespace before newline
-            b"SGVsbG8sIFdvcmxkIQ== \r\n".to_vec(),
-            // Longer content with various line lengths
-            b"VGhpcyBpcyBhIGxvbmdlciB0ZXN0IG1lc3NhZ2UgdGhhdCBzcGFucyBtdWx0aXBs\r\nZSBsaW5lcyBvZiBiYXNlNjQgZW5jb2RlZCBjb250ZW50Lg==\r\n".to_vec(),
-        ];
-
-        for (i, original_encoded) in test_cases.iter().enumerate() {
-            let (decoded, meta) =
-                EmailCompressor::decode_base64_with_meta(original_encoded).unwrap();
-            let re_encoded = EmailCompressor::encode_base64_with_meta(&decoded, &meta);
-            assert_eq!(
-                original_encoded,
-                &re_encoded,
-                "Test case {} failed:\nOriginal: {:?}\nRe-encoded: {:?}",
-                i,
-                String::from_utf8_lossy(original_encoded),
-                String::from_utf8_lossy(&re_encoded)
-            );
-        }
-    }
 
     #[test]
     fn test_compression_algorithms() {
@@ -1097,18 +893,11 @@ mod tests {
 
     #[test]
     fn test_algorithm_selection() {
-        // Low compression level (1-3) uses LZ4 for text
-        let compressor_fast = EmailCompressor::new(3);
-        assert_eq!(
-            compressor_fast.select_algorithm("text/plain", &[0u8; 200]),
-            CompressionAlgorithm::Lz4
-        );
-
-        // High compression level (4+) uses Zstd for text
+        // Trial selection picks the smallest of Zstd/LZ4/Gzip for text.
         let compressor_high = EmailCompressor::new(6);
-        assert_eq!(
+        assert_ne!(
             compressor_high.select_algorithm("text/plain", &[0u8; 200]),
-            CompressionAlgorithm::Zstd
+            CompressionAlgorithm::None
         );
 
         // JPEG should not be compressed
@@ -1128,5 +917,98 @@ mod tests {
             compressor_high.select_algorithm("multipart/mixed", &[0u8; 500]),
             CompressionAlgorithm::None
         );
+
+        // Incompressible data: nothing wins, so None
+        let randomish: Vec<u8> = (0..500u32)
+            .map(|i| ((i.wrapping_mul(2654435761)) >> 24) as u8)
+            .collect();
+        assert_eq!(
+            compressor_high.select_algorithm("application/octet-stream", &randomish),
+            CompressionAlgorithm::None
+        );
+    }
+
+    #[test]
+    fn test_trial_selection_picks_smallest() {
+        // Selection must match an actual trial of every candidate.
+        let compressor = EmailCompressor::new(6);
+        let data: Vec<u8> = b"The quick brown fox jumps over the lazy dog. ".repeat(200);
+        let selected = compressor.select_algorithm("text/plain", &data);
+        let mut best = CompressionAlgorithm::None;
+        let mut best_len = data.len();
+        for cand in [
+            CompressionAlgorithm::Zstd,
+            CompressionAlgorithm::Lz4,
+            CompressionAlgorithm::Gzip,
+        ] {
+            let size = compressor.compress(&data, cand).unwrap().len();
+            if size < best_len {
+                best = cand;
+                best_len = size;
+            }
+        }
+        assert_eq!(selected, best);
+        assert_ne!(selected, CompressionAlgorithm::None);
+    }
+
+    #[test]
+    fn test_nested_message_roundtrip() {
+        let raw = b"From: a@b.c\r\nSubject: nested\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=outer\r\n\r\n\
+--outer\r\nContent-Type: message/rfc822\r\n\r\n\
+From: inner@x.y\r\nSubject: inner\r\nContent-Type: text/plain\r\n\r\n\
+inner body here\r\n\
+--outer\r\nContent-Type: text/plain\r\n\r\nouter text\r\n--outer--\r\n";
+        let compressor = EmailCompressor::new(6);
+        let (report, _parts) = compressor.compress_email_full(raw).unwrap();
+        assert!(
+            report.full_reconstruction_verified,
+            "errors: {:?}",
+            report.errors
+        );
+        // Inner parts are visited individually (container + inner + outer).
+        assert!(report.part_reports.len() >= 4);
+    }
+
+    #[test]
+    fn test_decompress_limited() {
+        let compressor = EmailCompressor::new(6);
+        let data = vec![b'a'; 10_000];
+        let compressed = compressor
+            .compress(&data, CompressionAlgorithm::Zstd)
+            .unwrap();
+        assert!(
+            EmailCompressor::decompress_limited(&compressed, CompressionAlgorithm::Zstd, 100)
+                .is_err()
+        );
+        assert_eq!(
+            EmailCompressor::decompress_limited(&compressed, CompressionAlgorithm::Zstd, 20_000)
+                .unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn test_full_email_reconstruction_qp_and_embedded_base64() {
+        // Quoted-printable body with =XX escapes, plus a Base64 body with
+        // embedded whitespace: both must verify byte-for-byte.
+        let raw = b"From: a@b.c\r\nSubject: t\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/plain; charset=UTF-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+Caf=C3=A9 =3D test =20trailing\r\n\
+--b\r\nContent-Type: application/octet-stream; name=\"x.bin\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-Disposition: attachment; filename=\"x.bin\"\r\n\r\n\
+SGVs bG8s IFdv cmxkIQ==\r\n\
+--b--\r\n";
+        let compressor = EmailCompressor::new(6);
+        let (report, parts) = compressor.compress_email_full(raw).unwrap();
+        assert!(
+            report.full_reconstruction_verified,
+            "errors: {:?}",
+            report.errors
+        );
+        assert_eq!(parts.len(), report.part_reports.len());
     }
 }

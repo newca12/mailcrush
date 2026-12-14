@@ -22,12 +22,13 @@ MailCrush is a command-line tool designed to analyze, compress, and decompress e
 - **MIME Structure Analysis**: Deep inspection of email structure including nested multipart messages
 - **Batch Processing**: Process entire directories of emails recursively
 - **Detailed Statistics**: Compression reports with per-part breakdowns
+- **Readable Display**: `show` renders an email like a mail client (headers, body, attachments), also available as the standalone `mailcrush-extractor` library crate
 
 ## Installation
 
 ### From Source
 
-Requires Rust 2024 edition :
+Requires Rust 1.98 or newer (2024 edition; see `rust-version` in `Cargo.toml`):
 
 ```bash
 git clone https://github.com/newca12/mailcrush.git
@@ -63,8 +64,12 @@ mailcrush stats email.eml
 # Validate email structure
 mailcrush validate email.eml
 
-# Extract attachments
+# Extract attachments (transfer-decoded, filenames sanitized)
 mailcrush extract email.eml -o ./attachments/
+
+# Display an email like a mail client would
+mailcrush show email.eml
+mailcrush show --text --attachments email.eml
 ```
 
 ### Command Reference
@@ -79,6 +84,7 @@ mailcrush extract email.eml -o ./attachments/
 | `extract` | Extract attachments from an email |
 | `validate` | Validate email structure |
 | `stats` | Show compression statistics for an email |
+| `show` | Display email content like Thunderbird or Outlook (`--text`, `--html2text`, `--attachments`, `--all-headers`, `--no-separator`) |
 
 ### Global Options
 
@@ -134,25 +140,63 @@ Options:
   -a, --all                 Extract all parts, not just attachments
 ```
 
+Extracted files are transfer-decoded (Base64/quoted-printable removed).
+Attachment names from email headers are sanitized to a plain file name
+inside the output directory, so a crafted `filename="../../evil"` cannot
+escape it. Multipart containers are skipped under `--all`.
+
+### Behavior notes
+
+- When a directory is given, only `.eml` files are processed (`.mcr` for
+  `read`); an explicitly named file is always accepted.
+- With multiple input files, `--output` must be a directory; a `.mcr`/`.eml`
+  file path is rejected up front and nothing is overwritten.
+- If any file in a batch fails, it is reported and the process exits
+  non-zero after processing the remaining files. Batch processing is
+  parallel (one worker per CPU core); per-file reports may interleave.
+- `validate` is strict: besides parsing, it requires header fields, at
+  least one of From/To/Subject/Date, sub-parts for multipart roots, and no
+  parser-limit truncation. An email with no text or HTML body makes `show`
+  fail with "no text content available".
+- Nested `message/rfc822` messages are traversed: their inner parts are
+  analyzed, compressed, and extracted individually (transfer-decoded nested
+  sources that cannot be mapped into the outer file are kept opaque).
+
 ## File Format
 
-MailCrush uses the `.mcr` extension for compressed email files. The format stores:
+MailCrush uses the `.mcr` extension for compressed email files. The current
+writer emits **MCR7** (all lengths are `u64`); the reader also accepts the
+legacy MCR3–MCR6 formats (note: legacy files did not store whitespace
+embedded inside Base64 lines, so those cannot be reproduced byte-for-byte
+from a legacy archive, and they have no whole-email footer hash).
 
-- Compressed email parts with their metadata
-- Original encoding information for perfect reconstruction
-- Content hashes for integrity verification
+An MCR7 archive stores:
+
+- A header (`MCR6` magic, original size, part count, structure sizes)
+- The email "skeleton" — headers, boundaries and other non-body bytes with
+  part bodies removed — compressed with Zstd
+- Each part: skeleton placeholder offset, compression algorithm, original
+  transfer encoding, compressed payload, the SHA-256 of the decoded body,
+  and (for Base64 parts) full line-layout metadata (line lengths, CRLF/LF,
+  trailing and embedded whitespace) for byte-identical reconstruction
+- A footer with the SHA-256 of the complete original email
+
+On reading, every part hash and the whole-email hash are verified, the
+reconstructed size must match the header, and decompression is bounded by
+absolute limits (skeleton ≤ 1 GiB, single part ≤ 16 GiB, reconstructed
+email ≤ ~17 GiB) regardless of header claims, so a corrupted or crafted
+archive is rejected instead of silently producing wrong output. Reading and
+writing are streamed (parts are processed one at a time; `read -o` and
+`compress` write via a temporary file renamed into place only after
+successful verification).
 
 ## How It Works
 
 1. **Parse**: The email is parsed using the `mail-parser` library to extract MIME structure
 2. **Analyze**: Each part is analyzed for content type, encoding, and compressibility
-3. **Decode**: Base64 and quoted-printable encoded parts are decoded to their raw form
-4. **Compress**: Each part is compressed using the most suitable algorithm:
-   - **LZ4**: Fast compression for text content
-   - **Zstd**: Balanced compression for general content
-   - **Gzip**: Good general-purpose compression
-   - **None**: For already-compressed content (images, archives, etc.)
-5. **Verify**: The original email is reconstructed and hash-verified to ensure lossless compression
+3. **Decode**: Base64 parts are decoded to their raw form (line-layout metadata is kept). Quoted-printable parts are stored as-is — decoding them would make byte-identical reconstruction difficult for negligible gain. Malformed Base64 falls back to raw storage.
+4. **Compress**: Already-compressed formats (images, archives, media) and tiny parts are stored uncompressed. Other parts up to 4 MiB are trial-compressed with **Zstd**, **LZ4** and **Gzip** and the smallest result wins (`None` if nothing shrinks the data); larger parts use a content-type/level heuristic and are downgraded to `None` if the output would not shrink.
+5. **Verify**: The email is reconstructed in memory and compared byte-for-byte (SHA-256) with the original. Compression is aborted — no archive is written — if verification fails.
 
 ## Example Compression Report
 
@@ -218,6 +262,9 @@ This example shows:
 - [flate2](https://crates.io/crates/flate2) - Gzip compression
 - [clap](https://crates.io/crates/clap) - Command-line argument parsing
 - [sha2](https://crates.io/crates/sha2) - SHA-256 hashing for verification
+- [serde](https://crates.io/crates/serde) / [serde_json](https://crates.io/crates/serde_json) - JSON output for `analyze`
+- [memmap2](https://crates.io/crates/memmap2) - memory-mapped file access for parts of the CLI
+- `mailcrush-extractor` (workspace crate) - readable-text extraction used by `show`
 
 ### License ###
 © 2026 Olivier ROLAND. Distributed under the GPLv3 License.

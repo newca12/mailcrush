@@ -49,7 +49,7 @@ enum Commands {
         brief: bool,
 
         /// Output format (text, json)
-        #[arg(short, long, default_value = "text")]
+        #[arg(short, long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
 
@@ -98,7 +98,7 @@ enum Commands {
         output: Option<PathBuf>,
 
         /// Compression level (1-9, default: 6)
-        #[arg(short, long, default_value = "6")]
+        #[arg(short, long, default_value = "6", value_parser = parse_compression_level)]
         level: u8,
 
         /// Dry run - show what would be compressed without actually compressing
@@ -218,6 +218,37 @@ enum Commands {
     },
 }
 
+fn parse_compression_level(s: &str) -> Result<u8, String> {
+    match s.parse::<u8>() {
+        Ok(level @ 1..=9) => Ok(level),
+        _ => Err("compression level must be between 1 and 9".to_string()),
+    }
+}
+
+/// With multiple input files, `--output` must denote a directory, never a
+/// single file. A path ending in the target file extension (`.mcr` when
+/// compressing, `.eml` when decompressing) counts as a file.
+fn validate_multi_file_output(
+    file_count: usize,
+    output: &Option<PathBuf>,
+    target_ext: &str,
+) -> Result<(), MailCrushError> {
+    if file_count > 1
+        && let Some(out) = output
+        && !out.is_dir()
+        && !out.to_string_lossy().ends_with('/')
+        && out
+            .extension()
+            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(target_ext))
+    {
+        return Err(MailCrushError::ConfigError(format!(
+            "Cannot specify --output as a .{} file with multiple input files. Use a directory as output instead.",
+            target_ext
+        )));
+    }
+    Ok(())
+}
+
 fn setup_logging(verbose: bool, debug: bool) {
     let level = if debug {
         Level::DEBUG
@@ -238,7 +269,14 @@ fn setup_logging(verbose: bool, debug: bool) {
     tracing::subscriber::set_global_default(subscriber).expect("Failed to set tracing subscriber");
 }
 
-fn main() -> Result<(), MailCrushError> {
+fn main() {
+    if let Err(e) = run_cli() {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn run_cli() -> Result<(), MailCrushError> {
     let cli = Cli::parse();
 
     setup_logging(cli.verbose, cli.debug);
@@ -280,23 +318,14 @@ fn main() -> Result<(), MailCrushError> {
                 .into_iter()
                 .filter(|f| f.extension().is_none_or(|ext| ext != "mcr"))
                 .collect();
-            // If multiple files and output is specified, it must be a directory
-            if files.len() > 1
-                && let Some(ref out) = output
-                && out.exists()
-                && !out.is_dir()
-            {
-                return Err(MailCrushError::ConfigError(
-                    "Cannot specify --output as a file with multiple input files. Use a directory as output instead.".to_string()
-                ));
-            }
+            validate_multi_file_output(files.len(), &output, "mcr")?;
             // Determine the base path for relative path computation
             let base_path = if path.is_dir() {
                 Some(path.as_path())
             } else {
                 None
             };
-            run_compress_batch(&files, timer, |file| {
+            run_compress_batch(&files, timer, dry_run, |file| {
                 compress::run(file, output.as_deref(), base_path, level, dry_run)
             })?;
         }
@@ -363,16 +392,7 @@ fn main() -> Result<(), MailCrushError> {
             timer,
         } => {
             let files = collect_mcr_files(&path, recursive)?;
-            // If multiple files and output is specified, it must be a directory
-            if files.len() > 1
-                && let Some(ref out) = output
-                && out.exists()
-                && !out.is_dir()
-            {
-                return Err(MailCrushError::ConfigError(
-                    "Cannot specify --output as a file with multiple input files. Use a directory as output instead.".to_string()
-                ));
-            }
+            validate_multi_file_output(files.len(), &output, "eml")?;
             // Determine the base path for relative path computation
             let base_path = if path.is_dir() {
                 Some(path.as_path())
@@ -388,48 +408,71 @@ fn main() -> Result<(), MailCrushError> {
     Ok(())
 }
 
-/// Run a command on multiple files with batch statistics
-fn run_batch<F>(files: &[PathBuf], timer: bool, mut op: F) -> Result<(), MailCrushError>
+fn batch_worker_count(file_count: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(file_count.max(1))
+        .max(1)
+}
+
+struct BatchOutcome<T> {
+    file: PathBuf,
+    result: Result<T, MailCrushError>,
+    elapsed: Duration,
+}
+
+/// Run `op` over all files in parallel (scoped worker threads). Results
+/// are returned in completion order. With multiple files the per-file
+/// separators are printed by the workers, so multi-line per-file reports
+/// may interleave in batch mode.
+fn run_parallel<T, F>(files: &[PathBuf], op: &F) -> Vec<BatchOutcome<T>>
 where
-    F: FnMut(&std::path::Path) -> Result<(), MailCrushError>,
+    F: Fn(&std::path::Path) -> Result<T, MailCrushError> + Sync,
+    T: Send,
 {
-    if files.is_empty() {
-        println!("📭 No email files found.");
-        return Ok(());
-    }
-
-    let mut stats = BatchStats::new();
-    stats.total = files.len();
-
+    let workers = batch_worker_count(files.len());
     let show_separator = files.len() > 1;
-    let batch_start = if timer { Some(Instant::now()) } else { None };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<BatchOutcome<T>>();
 
-    for (i, file) in files.iter().enumerate() {
-        if show_separator {
-            if i > 0 {
-                println!();
-            }
-            println!("━━━ {} ━━━", file.display());
-        }
-
-        let file_start = if timer { Some(Instant::now()) } else { None };
-        match op(file) {
-            Ok(()) => {
-                stats.record_success();
-                if let Some(start) = file_start {
-                    stats.add_time(start.elapsed());
-                    if !show_separator {
-                        println!("⏱️  Time: {}", format_duration(start.elapsed()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= files.len() {
+                        break;
+                    }
+                    let file = &files[index];
+                    if show_separator {
+                        println!("━━━ {} ━━━", file.display());
+                    }
+                    let start = Instant::now();
+                    let result = op(file);
+                    let outcome = BatchOutcome {
+                        file: file.to_path_buf(),
+                        result,
+                        elapsed: start.elapsed(),
+                    };
+                    if tx.send(outcome).is_err() {
+                        break;
                     }
                 }
-            }
-            Err(e) => {
-                eprintln!("❌ Error processing {:?}: {}", file, e);
-                stats.record_failure();
-            }
+            });
         }
-    }
+        drop(tx);
+        rx.iter().collect::<Vec<_>>()
+    })
+}
 
+fn finish_batch(
+    files: &[PathBuf],
+    batch_start: Option<Instant>,
+    stats: &BatchStats,
+) -> Result<(), MailCrushError> {
     stats.print_summary();
     if let Some(start) = batch_start
         && files.len() > 1
@@ -440,67 +483,97 @@ where
             format_duration(total_elapsed),
             format_duration(total_elapsed / files.len() as u32)
         );
+    }
+
+    if stats.failed > 0 {
+        return Err(MailCrushError::BatchFailed {
+            failed: stats.failed,
+            total: stats.total,
+        });
     }
 
     Ok(())
 }
 
-/// Run compress command on multiple files with compression-specific batch statistics
-fn run_compress_batch<F>(files: &[PathBuf], timer: bool, mut op: F) -> Result<(), MailCrushError>
+/// Run a command on multiple files in parallel with batch statistics
+fn run_batch<F>(files: &[PathBuf], timer: bool, op: F) -> Result<(), MailCrushError>
 where
-    F: FnMut(&std::path::Path) -> Result<compress::CompressionResult, MailCrushError>,
+    F: Fn(&std::path::Path) -> Result<(), MailCrushError> + Sync,
 {
     if files.is_empty() {
-        println!("📭 No email files found.");
-        return Ok(());
+        return Err(MailCrushError::ConfigError(
+            "No email files found.".to_string(),
+        ));
     }
 
     let mut stats = BatchStats::new();
     stats.total = files.len();
-
-    let show_separator = files.len() > 1;
     let batch_start = if timer { Some(Instant::now()) } else { None };
 
-    for (i, file) in files.iter().enumerate() {
-        if show_separator {
-            if i > 0 {
-                println!();
-            }
-            println!("━━━ {} ━━━", file.display());
-        }
-
-        let file_start = if timer { Some(Instant::now()) } else { None };
-        match op(file) {
-            Ok(result) => {
+    for outcome in run_parallel(files, &op) {
+        match outcome.result {
+            Ok(()) => {
                 stats.record_success();
-                stats.add_compression_stats(result.original_size, result.archive_size);
-                if let Some(start) = file_start {
-                    stats.add_time(start.elapsed());
-                    if !show_separator {
-                        println!("⏱️  Time: {}", format_duration(start.elapsed()));
+                if timer {
+                    stats.add_time(outcome.elapsed);
+                    if files.len() == 1 {
+                        println!("⏱️  Time: {}", format_duration(outcome.elapsed));
                     }
                 }
             }
             Err(e) => {
-                eprintln!("❌ Error processing {:?}: {}", file, e);
+                eprintln!("❌ Error processing {:?}: {}", outcome.file, e);
                 stats.record_failure();
             }
         }
     }
 
-    stats.print_summary();
-    if let Some(start) = batch_start
-        && files.len() > 1
-    {
-        let total_elapsed = start.elapsed();
-        println!(
-            "⏱️  Total time: {} ({}/file avg)",
-            format_duration(total_elapsed),
-            format_duration(total_elapsed / files.len() as u32)
-        );
+    finish_batch(files, batch_start, &stats)
+}
+
+/// Run compress command on multiple files in parallel with
+/// compression-specific batch statistics
+fn run_compress_batch<F>(
+    files: &[PathBuf],
+    timer: bool,
+    dry_run: bool,
+    op: F,
+) -> Result<(), MailCrushError>
+where
+    F: Fn(&std::path::Path) -> Result<compress::CompressionResult, MailCrushError> + Sync,
+{
+    if files.is_empty() {
+        return Err(MailCrushError::ConfigError(
+            "No email files found.".to_string(),
+        ));
     }
 
-    Ok(())
+    let mut stats = BatchStats::new();
+    stats.total = files.len();
+    let batch_start = if timer { Some(Instant::now()) } else { None };
+
+    for outcome in run_parallel(files, &op) {
+        match outcome.result {
+            Ok(result) => {
+                stats.record_success();
+                if !dry_run {
+                    stats.add_compression_stats(result.original_size, result.archive_size);
+                }
+                if timer {
+                    stats.add_time(outcome.elapsed);
+                    if files.len() == 1 {
+                        println!("⏱️  Time: {}", format_duration(outcome.elapsed));
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("❌ Error processing {:?}: {}", outcome.file, e);
+                stats.record_failure();
+            }
+        }
+    }
+
+    finish_batch(files, batch_start, &stats)
 }
 
 /// Format a duration for display

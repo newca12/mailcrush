@@ -11,19 +11,23 @@
 //! # Example
 //!
 //! ```no_run
-//! # async fn demo() -> Result<(), mailcrush_extractor::Error> {
 //! let raw_mail = std::fs::read("message.eml")?;
 //! // Same as `mailcrush show --text --attachments`
-//! let text = mailcrush_extractor::get_text_content(&raw_mail, true, false, true, true, true).await?;
+//! let options = mailcrush_extractor::TextOptions {
+//!     text: true,
+//!     attachments: true,
+//!     all_headers: true,
+//!     ..Default::default()
+//! };
+//! let text = mailcrush_extractor::get_text_content(&raw_mail, options)?;
 //! println!("{text}");
-//! # Ok(())
-//! # }
+//! # Ok::<(), mailcrush_extractor::Error>(())
 //! ```
 
 use std::fmt;
 use std::fmt::Write as _;
 
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::{AddressList, Mailbox, MessageParser, PartKind};
 
 /// Errors returned by [`get_text_content`].
 #[derive(Debug)]
@@ -52,7 +56,14 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {
@@ -60,35 +71,51 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// Extract the formatted text content from raw email bytes.
+/// Options controlling [`get_text_content`].
 ///
-/// The output replicates the `mailcrush show` command:
-///
-/// - **Header block** – From / To / Cc / Date / Subject followed by a separator.
-/// - **Body** – selected by the `text` and `html2text` flags (see below).
-/// - **Attachment footer** – listed when `attachments` is `true`.
-///
-/// # Body mode
+/// Body mode:
 ///
 /// | `text` | `html2text` | Behaviour |
 /// |--------|-------------|-----------|
 /// | `true` | _ignored_   | Plain-text body; falls back to stripped HTML. |
 /// | `false`| `true`      | HTML body converted to plain text via `html2text`; falls back to plain text. |
 /// | `false`| `false`     | Raw HTML body; falls back to plain text. |
+#[derive(Debug, Clone, Copy)]
+pub struct TextOptions {
+    /// Show the plain-text body instead of HTML.
+    pub text: bool,
+    /// Convert the HTML body to formatted plain text.
+    pub html2text: bool,
+    /// List attachment names and sizes in a footer.
+    pub attachments: bool,
+    /// Show From/To/Cc/Date headers in addition to Subject.
+    pub all_headers: bool,
+    /// Print a separator line between the headers and the body.
+    pub separator: bool,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self {
+            text: false,
+            html2text: false,
+            attachments: false,
+            all_headers: false,
+            separator: true,
+        }
+    }
+}
+
+/// Extract the formatted text content from raw email bytes.
 ///
-/// # Header options
+/// The output replicates the `mailcrush show` command:
 ///
-/// - `all_headers` – when `true`, display From, To, Cc, Date and Subject.
-///   When `false` (the default-friendly mode), only Subject is shown.
-/// - `separator` – when `true`, print a `─` line between the headers and the body.
-pub async fn get_text_content(
-    file_content: &Vec<u8>,
-    text: bool,
-    html2text: bool,
-    attachments: bool,
-    all_headers: bool,
-    separator: bool,
-) -> Result<String, Error> {
+/// - **Header block** – From / To / Cc / Date / Subject followed by a separator
+///   (only Subject unless `options.all_headers` is set).
+/// - **Body** – selected by `options.text` and `options.html2text` (see
+///   [`TextOptions`]).
+/// - **Attachment footer** – listed when `options.attachments` is `true`.
+pub fn get_text_content(file_content: &[u8], options: TextOptions) -> Result<String, Error> {
     if file_content.is_empty() {
         return Err(Error::EmptyMail);
     }
@@ -96,61 +123,25 @@ pub async fn get_text_content(
     let message = MessageParser::default()
         .parse(file_content)
         .ok_or_else(|| Error::ParseError("mail-parser returned None".to_string()))?;
+    let root = message.root();
 
     let mut out = String::new();
 
     // --- Header block (Thunderbird / Outlook style) ---
-    let subject = message.subject().unwrap_or("(No Subject)");
-
-    let from = message
+    let subject = root.subject().unwrap_or("(No Subject)");
+    let from = root
         .from()
         .and_then(|a| a.first())
-        .map(|a| {
-            if let Some(name) = a.name() {
-                format!("{} <{}>", name, a.address().unwrap_or(""))
-            } else {
-                a.address().unwrap_or("").to_string()
-            }
-        })
+        .map(format_mailbox)
         .unwrap_or_else(|| "Unknown".to_string());
-
-    let to = message
-        .to()
-        .map(|addrs| {
-            addrs
-                .iter()
-                .map(|a| {
-                    if let Some(name) = a.name() {
-                        format!("{} <{}>", name, a.address().unwrap_or(""))
-                    } else {
-                        a.address().unwrap_or("").to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_else(|| "Unknown".to_string());
-
-    let cc = message.cc().map(|addrs| {
-        addrs
-            .iter()
-            .map(|a| {
-                if let Some(name) = a.name() {
-                    format!("{} <{}>", name, a.address().unwrap_or(""))
-                } else {
-                    a.address().unwrap_or("").to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
-
-    let date = message
+    let to = format_address_list(root.to()).unwrap_or_else(|| "Unknown".to_string());
+    let cc = format_address_list(root.cc());
+    let date = root
         .date()
         .map(|d| d.to_rfc3339())
         .unwrap_or_else(|| "Unknown Date".to_string());
 
-    if all_headers {
+    if options.all_headers {
         let _ = writeln!(out, "From:    {from}");
         let _ = writeln!(out, "To:      {to}");
         if let Some(ref cc_val) = cc {
@@ -159,73 +150,67 @@ pub async fn get_text_content(
         let _ = writeln!(out, "Date:    {date}");
     }
     let _ = writeln!(out, "Subject: {subject}");
-    if separator {
+    if options.separator {
         let _ = writeln!(out, "{}", "─".repeat(78));
     } else {
         let _ = writeln!(out);
     }
 
     // --- Body ---
-    if text {
-        match message.body_text(0) {
-            Some(body) => {
-                let _ = writeln!(out, "{body}");
-            }
-            None => match message.body_html(0) {
-                Some(html) => {
-                    let _ = writeln!(
-                        out,
-                        "[No plain text version available, showing stripped HTML]\n"
-                    );
-                    let _ = writeln!(out, "{}", strip_html_tags(&html));
-                }
-                None => {
-                    let _ = writeln!(out, "[No text content available]");
-                }
-            },
+    // All text body parts and all HTML body parts (not just the first),
+    // joined in document order.
+    let text_bodies: Vec<String> = root
+        .text_body()
+        .filter(|part| matches!(part.kind(), PartKind::Text))
+        .filter_map(|part| part.text().map(|t| t.into_owned()))
+        .collect();
+    let html_bodies: Vec<String> = root
+        .html_body()
+        .filter(|part| matches!(part.kind(), PartKind::Html))
+        .filter_map(|part| part.text().map(|t| t.into_owned()))
+        .collect();
+
+    if text_bodies.is_empty() && html_bodies.is_empty() {
+        return Err(Error::NoContent);
+    }
+
+    if options.text {
+        if !text_bodies.is_empty() {
+            let _ = writeln!(out, "{}", text_bodies.join("\n"));
+        } else {
+            let _ = writeln!(
+                out,
+                "[No plain text version available, showing stripped HTML]\n"
+            );
+            let _ = writeln!(out, "{}", strip_html_tags(&html_bodies.join("\n")));
         }
-    } else if html2text {
-        match message.body_html(0) {
-            Some(html) => {
+    } else if options.html2text {
+        if !html_bodies.is_empty() {
+            for html in &html_bodies {
                 let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     html2text::from_read(html.as_bytes(), 78).unwrap_or_else(|_| html.to_string())
                 }))
-                .unwrap_or_else(|_| strip_html_tags(&html));
+                .unwrap_or_else(|_| strip_html_tags(html));
                 let _ = writeln!(out, "{rendered}");
             }
-            None => match message.body_text(0) {
-                Some(body) => {
-                    let _ = writeln!(out, "[No HTML version available, showing plain text]\n");
-                    let _ = writeln!(out, "{body}");
-                }
-                None => {
-                    let _ = writeln!(out, "[No content available]");
-                }
-            },
+        } else {
+            let _ = writeln!(out, "[No HTML version available, showing plain text]\n");
+            let _ = writeln!(out, "{}", text_bodies.join("\n"));
         }
     } else {
         // Default: raw HTML
-        match message.body_html(0) {
-            Some(html) => {
-                let _ = writeln!(out, "{html}");
-            }
-            None => match message.body_text(0) {
-                Some(body) => {
-                    let _ = writeln!(out, "[No HTML version available, showing plain text]\n");
-                    let _ = writeln!(out, "{body}");
-                }
-                None => {
-                    let _ = writeln!(out, "[No content available]");
-                }
-            },
+        if !html_bodies.is_empty() {
+            let _ = writeln!(out, "{}", html_bodies.join("\n"));
+        } else {
+            let _ = writeln!(out, "[No HTML version available, showing plain text]\n");
+            let _ = writeln!(out, "{}", text_bodies.join("\n"));
         }
     }
 
     // --- Attachments footer ---
-    if attachments {
+    if options.attachments {
         let attachment_parts: Vec<_> = message
-            .parts
-            .iter()
+            .attachments()
             .filter(|part| part.attachment_name().is_some())
             .collect();
 
@@ -237,13 +222,29 @@ pub async fn get_text_content(
 
             for part in &attachment_parts {
                 let name = part.attachment_name().unwrap_or("(unnamed)");
-                let size = part.contents().len();
+                let size = part.decoded().len();
                 let _ = writeln!(out, "   {} ({})", name, format_size(size));
             }
         }
     }
 
     Ok(out)
+}
+
+fn format_mailbox(mailbox: Mailbox<'_>) -> String {
+    match mailbox.name() {
+        Some(name) => format!("{} <{}>", name, mailbox.address().unwrap_or("")),
+        None => mailbox.address().unwrap_or("").to_string(),
+    }
+}
+
+fn format_address_list(list: Option<AddressList<'_>>) -> Option<String> {
+    list.map(|list| {
+        list.mailboxes()
+            .map(format_mailbox)
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
 }
 
 /// Format a byte size in a human-readable way.
@@ -257,8 +258,9 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
-/// Very basic HTML tag stripper used as a last-resort fallback.
-fn strip_html_tags(html: &str) -> String {
+/// Very basic HTML tag stripper used as a last-resort fallback (also used by
+/// the main crate's `read` preview).
+pub fn strip_html_tags(html: &str) -> String {
     let mut result = String::with_capacity(html.len());
     let mut inside_tag = false;
     let mut last_was_newline = false;
@@ -295,12 +297,36 @@ fn strip_html_tags(html: &str) -> String {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn empty_mail_returns_error() {
+    #[test]
+    fn empty_mail_returns_error() {
         let empty: Vec<u8> = vec![];
         assert!(matches!(
-            get_text_content(&empty, false, false, false, true, true).await,
+            get_text_content(&empty, TextOptions::default()),
             Err(Error::EmptyMail)
         ));
+    }
+
+    #[test]
+    fn attachment_only_mail_returns_no_content() {
+        let raw = b"From: a@b.c\r\nSubject: files\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/octet-stream; name=\"x.bin\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"x.bin\"\r\n\r\naGVsbG8=\r\n--b--\r\n";
+        assert!(matches!(
+            get_text_content(raw, TextOptions::default()),
+            Err(Error::NoContent)
+        ));
+    }
+
+    #[test]
+    fn extracts_subject_and_text_body() {
+        let raw = b"From: Sender <sender@example.com>\r\nTo: Recipient <recipient@example.com>\r\nSubject: Hello there\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nBody text here.\r\n";
+        let out = get_text_content(
+            raw,
+            TextOptions {
+                text: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("Subject: Hello there"), "got:\n{out}");
+        assert!(out.contains("Body text here."), "got:\n{out}");
     }
 }

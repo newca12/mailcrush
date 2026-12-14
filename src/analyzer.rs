@@ -1,13 +1,23 @@
 //! Mail analysis functionality
 
-use mail_parser::*;
-use std::fs;
+use mail_parser::{Encoding, MessageParser, MessagePart, PartFlags};
+use serde::Serialize;
 use std::path::Path;
 
 use crate::error::MailCrushError;
+use crate::utils::content_type_string;
 
-/// Summary of a single mail part (MIME part)
-#[derive(Debug, Clone)]
+/// Format a part's content type as `type/subtype` (e.g. `text/plain`).
+pub(crate) fn format_content_type(part: &MessagePart<'_>) -> String {
+    match part.content_type() {
+        Some(ct) => content_type_string(ct.ctype(), ct.subtype()),
+        None => "application/octet-stream".to_string(),
+    }
+}
+
+/// Summary of a single mail part (MIME part), in document order of the
+/// top-level message.
+#[derive(Debug, Clone, Serialize)]
 pub struct MailPartSummary {
     /// Content type (e.g., "text/plain", "image/png")
     pub content_type: String,
@@ -15,24 +25,26 @@ pub struct MailPartSummary {
     pub filename: Option<String>,
     /// Decoded content size in bytes
     pub size: usize,
-    /// Encoded size in bytes (before decoding)
+    /// Encoded body size in bytes (body range in the raw email)
     pub encoded_size: usize,
     /// Encoding type (e.g., "Base64", "QuotedPrintable")
     pub encoding: String,
     /// Whether this part is an attachment
     pub is_attachment: bool,
-    /// Whether this part uses Base64 or QuotedPrintable encoding
+    /// Whether this part uses Base64 encoding
     pub is_base64: bool,
+    /// Whether this part uses quoted-printable encoding
+    pub is_quoted_printable: bool,
     /// Start offset in raw email bytes
     pub offset_start: usize,
     /// End offset in raw email bytes
     pub offset_end: usize,
-    /// Child parts (for multipart messages)
-    pub children: Vec<MailPartSummary>,
+    /// Nesting depth within the MIME structure (root part = 1)
+    pub depth: usize,
 }
 
 /// Complete summary of an analyzed email
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct MailSummary {
     /// Email subject
     pub subject: String,
@@ -42,7 +54,7 @@ pub struct MailSummary {
     pub date: String,
     /// Total size in bytes
     pub total_size: usize,
-    /// All mail parts
+    /// All mail parts of the top-level message, in document order
     pub parts: Vec<MailPartSummary>,
     /// Number of attachments
     pub attachment_count: usize,
@@ -71,14 +83,149 @@ pub struct ReconstructionPart {
     pub is_attachment: bool,
 }
 
+/// If `source` is a subslice of `raw`, return its start offset within `raw`.
+pub(crate) fn source_base_within(source: &[u8], raw: &[u8]) -> Option<usize> {
+    let start = source.as_ptr() as usize;
+    let end = start.checked_add(source.len())?;
+    let raw_start = raw.as_ptr() as usize;
+    let raw_end = raw_start.checked_add(raw.len())?;
+    if start >= raw_start && end <= raw_end {
+        Some(start - raw_start)
+    } else {
+        None
+    }
+}
+
+/// Absolute offset of a part's message source within the raw email bytes
+/// (0 for top-level parts and for sources not derived from `raw`).
+pub(crate) fn absolute_base(part: &MessagePart<'_>, raw: &[u8]) -> usize {
+    source_base_within(part.message().source_bytes(), raw).unwrap_or(0)
+}
+
+fn walk_parts<'m>(
+    part: MessagePart<'m>,
+    depth: usize,
+    raw: &[u8],
+    out: &mut Vec<(MessagePart<'m>, usize)>,
+) {
+    out.push((part, depth));
+    if part.is_multipart() {
+        for child in part.children() {
+            walk_parts(child, depth + 1, raw, out);
+        }
+    } else if part.is_message() {
+        // Descend into nested messages whose source is a slice of the raw
+        // email, so their offsets can be mapped to absolute positions.
+        // (Transfer-decoded nested sources live in parser-owned buffers;
+        // those containers are treated as opaque leaves.)
+        if let Some(nested) = part.nested()
+            && source_base_within(nested.source_bytes(), raw).is_some()
+        {
+            walk_parts(nested.root_part(), depth + 1, raw, out);
+        }
+    }
+}
+
+/// Collect every part in document order (descending into nested
+/// `message/rfc822` messages whose source lies within `raw`), with depths.
+pub(crate) fn collect_parts_with_depth<'m>(
+    root_part: MessagePart<'m>,
+    raw: &[u8],
+) -> Vec<(MessagePart<'m>, usize)> {
+    let mut out = Vec::new();
+    walk_parts(root_part, 1, raw, &mut out);
+    out
+}
+
+/// Collect every part in document order (see [`collect_parts_with_depth`]).
+pub fn collect_parts<'m>(root_part: MessagePart<'m>, raw: &[u8]) -> Vec<MessagePart<'m>> {
+    collect_parts_with_depth(root_part, raw)
+        .into_iter()
+        .map(|(part, _depth)| part)
+        .collect()
+}
+
 /// Mail analyzer for parsing and analyzing email structure
 pub struct MailAnalyzer;
 
 impl MailAnalyzer {
+    /// Memory-map a file (empty files map to `None`).
+    fn map_file<P: AsRef<Path>>(path: P) -> Result<Option<memmap2::Mmap>, MailCrushError> {
+        crate::utils::map_file(path)
+    }
+
     /// Load and analyze an email file from the filesystem
     pub fn load_and_analyze<P: AsRef<Path>>(path: P) -> Result<MailSummary, MailCrushError> {
-        let content = fs::read(path)?;
-        Self::analyze_mail(&content)
+        match Self::map_file(path)? {
+            Some(mmap) => Self::analyze_mail(&mmap),
+            None => Self::analyze_mail(&[]),
+        }
+    }
+
+    /// Load and strictly validate an email file (see [`Self::validate_mail`]).
+    pub fn load_and_validate<P: AsRef<Path>>(path: P) -> Result<MailSummary, MailCrushError> {
+        match Self::map_file(path)? {
+            Some(mmap) => Self::validate_mail(&mmap),
+            None => Self::validate_mail(&[]),
+        }
+    }
+
+    /// Strictly validate email content.
+    ///
+    /// Beyond successful parsing this requires: at least one header field,
+    /// at least one origination header (From/To/Subject/Date), a non-empty
+    /// part list, sub-parts for a multipart root, and no parser-flagged
+    /// or limit-truncated MIME structure.
+    pub fn validate_mail(content: &[u8]) -> Result<MailSummary, MailCrushError> {
+        if content.is_empty() {
+            return Err(MailCrushError::EmptyMail);
+        }
+
+        let message = MessageParser::default()
+            .parse(content)
+            .ok_or_else(|| MailCrushError::ParseError("Failed to parse email".to_string()))?;
+        let root = message.root();
+        let root_part = root.root_part();
+
+        if root_part.headers().is_empty() {
+            return Err(MailCrushError::InvalidStructure(
+                "no header fields found".to_string(),
+            ));
+        }
+        let has_origination = root.from().is_some()
+            || root.to().is_some()
+            || root.subject().is_some()
+            || root.date().is_some();
+        if !has_origination {
+            return Err(MailCrushError::InvalidStructure(
+                "no From, To, Subject or Date header found".to_string(),
+            ));
+        }
+
+        let parts = collect_parts(root_part, content);
+        if parts.is_empty() {
+            return Err(MailCrushError::InvalidStructure(
+                "no MIME parts found".to_string(),
+            ));
+        }
+        if root_part.is_multipart() && parts.len() < 2 {
+            return Err(MailCrushError::InvalidStructure(
+                "multipart message has no sub-parts".to_string(),
+            ));
+        }
+        for part in &parts {
+            let flags = part.flags();
+            // Note: UNTERMINATED is not rejected — many real-world messages
+            // (including this project's sample) omit the final boundary
+            // close delimiter yet parse unambiguously.
+            if flags.contains(PartFlags::LIMIT_REACHED) {
+                return Err(MailCrushError::InvalidStructure(
+                    "MIME structure exceeded parser limits".to_string(),
+                ));
+            }
+        }
+
+        Self::analyze_mail(content)
     }
 
     /// Analyze email content from raw bytes
@@ -90,13 +237,14 @@ impl MailAnalyzer {
         let message = MessageParser::default()
             .parse(content)
             .ok_or_else(|| MailCrushError::ParseError("Failed to parse email".to_string()))?;
+        let root = message.root();
 
-        let subject = message
+        let subject = root
             .subject()
             .map(|s| s.to_string())
             .unwrap_or_else(|| "No Subject".to_string());
 
-        let from = message
+        let from = root
             .from()
             .and_then(|a| a.first())
             .map(|a| {
@@ -108,7 +256,7 @@ impl MailAnalyzer {
             })
             .unwrap_or_else(|| "Unknown Sender".to_string());
 
-        let date = message
+        let date = root
             .date()
             .map(|d| d.to_rfc3339())
             .unwrap_or_else(|| "Unknown Date".to_string());
@@ -116,17 +264,21 @@ impl MailAnalyzer {
         let mut attachment_count = 0;
         let mut base64_count = 0;
         let mut raw_offsets = Vec::new();
+        let mut structure_depth = 0;
+        let mut parts = Vec::new();
 
-        let parts = Self::analyze_part_tree(
-            &message,
-            content,
-            0,
-            &mut attachment_count,
-            &mut base64_count,
-            &mut raw_offsets,
-        )?;
-
-        let structure_depth = Self::calculate_max_depth(&parts);
+        for (part, depth) in collect_parts_with_depth(root.root_part(), content) {
+            let summary = Self::analyze_single_part(&part, depth, content);
+            if summary.is_base64 {
+                base64_count += 1;
+            }
+            if summary.is_attachment {
+                attachment_count += 1;
+            }
+            structure_depth = structure_depth.max(summary.depth);
+            raw_offsets.push((summary.offset_start, summary.offset_end));
+            parts.push(summary);
+        }
 
         Ok(MailSummary {
             subject,
@@ -141,86 +293,35 @@ impl MailAnalyzer {
         })
     }
 
-    fn analyze_part_tree(
-        message: &Message,
-        raw_content: &[u8],
-        _depth: usize,
-        attachment_count: &mut usize,
-        base64_count: &mut usize,
-        raw_offsets: &mut Vec<(usize, usize)>,
-    ) -> Result<Vec<MailPartSummary>, MailCrushError> {
-        let mut parts = Vec::new();
-
-        for (part_idx, part) in message.parts.iter().enumerate() {
-            let part_summary = Self::analyze_single_part(
-                part,
-                raw_content,
-                part_idx,
-                attachment_count,
-                base64_count,
-                raw_offsets,
-            )?;
-            parts.push(part_summary);
-        }
-
-        Ok(parts)
-    }
-
     fn analyze_single_part(
-        part: &MessagePart,
-        _raw_content: &[u8],
-        _part_idx: usize,
-        attachment_count: &mut usize,
-        base64_count: &mut usize,
-        raw_offsets: &mut Vec<(usize, usize)>,
-    ) -> Result<MailPartSummary, MailCrushError> {
-        let content_type_str = part
-            .content_type()
-            .map(|ct| format!("{}/{:?}", ct.ctype(), ct.subtype()))
-            .unwrap_or_else(|| "application/octet-stream".to_string());
+        part: &MessagePart<'_>,
+        depth: usize,
+        raw_content: &[u8],
+    ) -> MailPartSummary {
+        let encoding = part.encoding();
+        let base = absolute_base(part, raw_content);
+        let offset_start = base + part.offset_body() as usize;
+        let offset_end = base + part.offset_end() as usize;
 
-        let is_attachment = part.attachment_name().is_some();
-        let encoding = part.encoding;
-        let is_base64 = matches!(encoding, Encoding::Base64 | Encoding::QuotedPrintable);
-
-        if is_base64 {
-            *base64_count += 1;
-        }
-
-        if is_attachment {
-            *attachment_count += 1;
-        }
-
-        let offset_start = part.offset_body as usize;
-        let offset_end = part.offset_end as usize;
-
-        raw_offsets.push((offset_start, offset_end));
-
-        let encoded_size = part.raw_len() as usize;
-        let actual_size = part.contents().len();
-
-        let filename = part.attachment_name().map(|s| s.to_string());
-
-        Ok(MailPartSummary {
-            content_type: content_type_str,
-            filename,
-            size: actual_size,
-            encoded_size,
+        MailPartSummary {
+            content_type: format_content_type(part),
+            filename: part.attachment_name().map(|s| s.to_string()),
+            // Multipart/message containers have no decoded body of their
+            // own (their content is the child parts).
+            size: if part.is_multipart() || part.is_message() {
+                0
+            } else {
+                part.decoded().len()
+            },
+            encoded_size: offset_end.saturating_sub(offset_start),
             encoding: format!("{:?}", encoding),
-            is_attachment,
-            is_base64,
+            is_attachment: part.attachment_name().is_some(),
+            is_base64: matches!(encoding, Encoding::Base64),
+            is_quoted_printable: matches!(encoding, Encoding::QuotedPrintable),
             offset_start,
             offset_end,
-            children: Vec::new(),
-        })
-    }
-
-    fn calculate_max_depth(parts: &[MailPartSummary]) -> usize {
-        parts
-            .iter()
-            .map(|part| 1 + Self::calculate_max_depth(&part.children))
-            .max()
-            .unwrap_or(0)
+            depth,
+        }
     }
 
     /// Extract raw part data for compression
@@ -229,7 +330,7 @@ impl MailAnalyzer {
         part: &MailPartSummary,
         raw_content: &'a [u8],
     ) -> Result<&'a [u8], MailCrushError> {
-        if part.offset_end > raw_content.len() {
+        if part.offset_end > raw_content.len() || part.offset_start > part.offset_end {
             return Err(MailCrushError::InvalidStructure(format!(
                 "Part offset out of bounds: {}-{}",
                 part.offset_start, part.offset_end
@@ -239,22 +340,17 @@ impl MailAnalyzer {
         Ok(&raw_content[part.offset_start..part.offset_end])
     }
 
-    /// Flatten a part tree into a list of reconstruction parts
+    /// Flatten a part summary into reconstruction parts (parts are stored
+    /// flat, in document order, so this is just the part itself).
     pub fn flatten_parts(part: &MailPartSummary) -> Vec<ReconstructionPart> {
-        let mut parts = vec![ReconstructionPart {
+        vec![ReconstructionPart {
             content_type: part.content_type.clone(),
             filename: part.filename.clone(),
             offset_start: part.offset_start,
             offset_end: part.offset_end,
             is_base64: part.is_base64,
             is_attachment: part.is_attachment,
-        }];
-
-        for child in &part.children {
-            parts.extend(Self::flatten_parts(child));
-        }
-
-        parts
+        }]
     }
 }
 
@@ -269,38 +365,55 @@ impl MailSummary {
 
     /// Print a detailed summary of the email structure
     pub fn print_detailed_summary(&self) {
-        println!("{}", "=".repeat(80));
-        println!("📧 MAIL STRUCTURE ANALYSIS (with byte offsets)");
-        println!("{}", "=".repeat(80));
+        let mut out = std::io::stdout().lock();
+        self.write_detailed_summary(&mut out);
+    }
 
-        println!("\n📋 HEADERS:");
-        println!("  Subject: {}", self.subject);
-        println!("  From: {}", self.from);
-        println!("  Date: {}", self.date);
+    /// Write the detailed summary to a writer.
+    pub fn write_detailed_summary<W: std::io::Write>(&self, out: &mut W) {
+        let _ = writeln!(out, "{}", "=".repeat(80));
+        let _ = writeln!(out, "📧 MAIL STRUCTURE ANALYSIS (with byte offsets)");
+        let _ = writeln!(out, "{}", "=".repeat(80));
 
-        println!("\n📊 STATISTICS:");
-        println!("  Total size: {:.2} KB", self.total_size as f64 / 1024.0);
-        println!("  Parts: {}", self.parts.len());
-        println!("  Attachments: {}", self.attachment_count);
-        println!("  Base64 encoded parts: {}", self.base64_count);
-        println!("  Structure depth: {}", self.structure_depth);
-        println!("  Raw offsets tracked: {}", self.raw_offsets.len());
+        let _ = writeln!(out, "\n📋 HEADERS:");
+        let _ = writeln!(out, "  Subject: {}", self.subject);
+        let _ = writeln!(out, "  From: {}", self.from);
+        let _ = writeln!(out, "  Date: {}", self.date);
 
-        println!("\n🔍 DETAILED STRUCTURE WITH OFFSETS:");
+        let _ = writeln!(out, "\n📊 STATISTICS:");
+        let _ = writeln!(
+            out,
+            "  Total size: {:.2} KB",
+            self.total_size as f64 / 1024.0
+        );
+        let _ = writeln!(out, "  Parts: {}", self.parts.len());
+        let _ = writeln!(out, "  Attachments: {}", self.attachment_count);
+        let _ = writeln!(out, "  Base64 encoded parts: {}", self.base64_count);
+        let _ = writeln!(out, "  Structure depth: {}", self.structure_depth);
+        let _ = writeln!(out, "  Raw offsets tracked: {}", self.raw_offsets.len());
+
+        let _ = writeln!(out, "\n🔍 DETAILED STRUCTURE WITH OFFSETS:");
         for (i, part) in self.parts.iter().enumerate() {
-            Self::print_part_with_offsets(part, i, 0);
+            Self::print_part_with_offsets(out, part, i, part.depth.saturating_sub(1));
         }
 
-        self.print_compression_analysis();
-        self.print_reconstruction_info();
+        self.write_compression_analysis(out);
+        self.write_reconstruction_info(out);
     }
 
     /// Print a brief summary of the email
     pub fn print_brief_summary(&self) {
-        println!("Subject: {}", self.subject);
-        println!("From: {}", self.from);
-        println!("Date: {}", self.date);
-        println!(
+        let mut out = std::io::stdout().lock();
+        self.write_brief_summary(&mut out);
+    }
+
+    /// Write the brief summary to a writer.
+    pub fn write_brief_summary<W: std::io::Write>(&self, out: &mut W) {
+        let _ = writeln!(out, "Subject: {}", self.subject);
+        let _ = writeln!(out, "From: {}", self.from);
+        let _ = writeln!(out, "Date: {}", self.date);
+        let _ = writeln!(
+            out,
             "Size: {:.2} KB | Parts: {} | Attachments: {}",
             self.total_size as f64 / 1024.0,
             self.parts.len(),
@@ -308,7 +421,12 @@ impl MailSummary {
         );
     }
 
-    fn print_part_with_offsets(part: &MailPartSummary, index: usize, depth: usize) {
+    fn print_part_with_offsets<W: std::io::Write>(
+        out: &mut W,
+        part: &MailPartSummary,
+        index: usize,
+        depth: usize,
+    ) {
         let indent = "  ".repeat(depth);
         let prefix = if depth == 0 {
             format!("Part {}:", index + 1)
@@ -316,108 +434,100 @@ impl MailSummary {
             format!("└─ Subpart {}:", index + 1)
         };
 
-        println!("{}{} {}", indent, prefix, part.content_type);
+        let _ = writeln!(out, "{}{} {}", indent, prefix, part.content_type);
 
         if let Some(filename) = &part.filename {
-            println!("{}   📎 Attachment: {}", indent, filename);
+            let _ = writeln!(out, "{}   📎 Attachment: {}", indent, filename);
         }
 
-        println!(
+        let _ = writeln!(
+            out,
             "{}   📏 Size: {} bytes (encoded: {} bytes)",
             indent, part.size, part.encoded_size
         );
-        println!("{}   🔧 Encoding: {}", indent, part.encoding);
-        println!(
+        let _ = writeln!(out, "{}   🔧 Encoding: {}", indent, part.encoding);
+        let _ = writeln!(
+            out,
             "{}   📍 Offsets: {}..{} (length: {})",
             indent,
             part.offset_start,
             part.offset_end,
-            part.offset_end - part.offset_start
+            part.offset_end.saturating_sub(part.offset_start)
         );
 
-        if part.is_base64 {
+        if part.is_base64 || part.is_quoted_printable {
             let overhead = part.encoded_size.saturating_sub(part.size);
-            println!("{}   💾 Base64 overhead: {} bytes", indent, overhead);
-        }
-
-        for (i, child) in part.children.iter().enumerate() {
-            Self::print_part_with_offsets(child, i, depth + 1);
+            let _ = writeln!(out, "{}   💾 Encoding overhead: {} bytes", indent, overhead);
         }
     }
 
-    fn print_compression_analysis(&self) {
-        let base64_parts: Vec<&MailPartSummary> = self
+    fn write_compression_analysis<W: std::io::Write>(&self, out: &mut W) {
+        let encoded_parts: Vec<&MailPartSummary> = self
             .parts
             .iter()
-            .flat_map(|p| Self::flatten_all_parts(p))
-            .filter(|p| p.is_base64)
+            .filter(|p| p.is_base64 || p.is_quoted_printable)
             .collect();
 
-        let total_base64_encoded: usize = base64_parts.iter().map(|p| p.encoded_size).sum();
-        let total_base64_original: usize = base64_parts.iter().map(|p| p.size).sum();
-        let base64_overhead = total_base64_encoded.saturating_sub(total_base64_original);
+        let total_encoded: usize = encoded_parts.iter().map(|p| p.encoded_size).sum();
+        let total_decoded: usize = encoded_parts.iter().map(|p| p.size).sum();
+        let overhead = total_encoded.saturating_sub(total_decoded);
 
-        println!("\n💡 COMPRESSION POTENTIAL:");
-        println!(
-            "  Base64 parts: {} (total encoded: {} bytes)",
-            base64_parts.len(),
-            total_base64_encoded
+        let _ = writeln!(out, "\n💡 COMPRESSION POTENTIAL:");
+        let _ = writeln!(
+            out,
+            "  Encoded parts (Base64/QP): {} (total encoded: {} bytes)",
+            encoded_parts.len(),
+            total_encoded
         );
-        println!("  Base64 original size: {} bytes", total_base64_original);
-        println!("  Base64 overhead: {} bytes", base64_overhead);
-        println!(
+        let _ = writeln!(out, "  Decoded size: {} bytes", total_decoded);
+        let _ = writeln!(out, "  Encoding overhead: {} bytes", overhead);
+        let _ = writeln!(
+            out,
             "  Potential size after decoding: {} bytes",
-            self.total_size.saturating_sub(base64_overhead)
+            self.total_size.saturating_sub(overhead)
         );
 
         if self.total_size > 0 {
-            println!(
+            let _ = writeln!(
+                out,
                 "  Potential compression ratio: {:.1}% of original",
-                ((self.total_size.saturating_sub(base64_overhead)) as f64 / self.total_size as f64)
+                ((self.total_size.saturating_sub(overhead)) as f64 / self.total_size as f64)
                     * 100.0
             );
         }
 
-        if !base64_parts.is_empty() {
-            println!("\n  Base64 parts details:");
-            for part in base64_parts {
+        if !encoded_parts.is_empty() {
+            let _ = writeln!(out, "\n  Encoded parts details:");
+            for part in encoded_parts {
                 let overhead = part.encoded_size.saturating_sub(part.size);
-                if let Some(filename) = &part.filename {
-                    println!(
-                        "    - {} ({} bytes → {} bytes, overhead: {})",
-                        filename, part.encoded_size, part.size, overhead
-                    );
-                } else {
-                    println!(
-                        "    - {} ({} bytes → {} bytes, overhead: {})",
-                        part.content_type, part.encoded_size, part.size, overhead
-                    );
-                }
+                let label = part.filename.as_deref().unwrap_or(&part.content_type);
+                let _ = writeln!(
+                    out,
+                    "    - {} ({} bytes → {} bytes, overhead: {})",
+                    label, part.encoded_size, part.size, overhead
+                );
             }
         }
     }
 
-    fn print_reconstruction_info(&self) {
-        println!("\n🔧 RECONSTRUCTION INFO:");
-        println!("  Total parts with offsets: {}", self.raw_offsets.len());
-        println!("  Offset ranges:");
+    fn write_reconstruction_info<W: std::io::Write>(&self, out: &mut W) {
+        let _ = writeln!(out, "\n🔧 RECONSTRUCTION INFO:");
+        let _ = writeln!(
+            out,
+            "  Total parts with offsets: {}",
+            self.raw_offsets.len()
+        );
+        let _ = writeln!(out, "  Offset ranges:");
 
         for (i, (start, end)) in self.raw_offsets.iter().enumerate() {
-            println!(
+            let _ = writeln!(
+                out,
                 "    Part {}: {}..{} ({} bytes)",
                 i + 1,
                 start,
                 end,
-                end - start
+                end.saturating_sub(*start)
             );
         }
-    }
-
-    fn flatten_all_parts(part: &MailPartSummary) -> Vec<&MailPartSummary> {
-        let mut parts = vec![part];
-        for child in &part.children {
-            parts.extend(Self::flatten_all_parts(child));
-        }
-        parts
     }
 }

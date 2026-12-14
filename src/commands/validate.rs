@@ -5,11 +5,12 @@ use tracing::info;
 
 use mailcrush::{MailAnalyzer, MailCrushError};
 
-/// Run the validate command
+/// Run the validate command (strict structural validation, see
+/// [`MailAnalyzer::validate_mail`])
 pub fn run(file: &Path) -> Result<(), MailCrushError> {
     info!("Validating email: {:?}", file);
 
-    match MailAnalyzer::load_and_analyze(file) {
+    match MailAnalyzer::load_and_validate(file) {
         Ok(summary) => {
             println!("✅ Email is valid");
             println!("   Subject: {}", summary.subject);
